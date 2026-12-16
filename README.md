@@ -1,16 +1,40 @@
-<p align="center">
-  <img src="./assets/banner.svg" alt="Trans Console (TC-Next) Animated Banner" width="100%" />
+<div align="center">
+
+<img src="./public/brand-icon.svg" alt="Trans Console Logo" width="80" height="80" />
+
+<h1>Trans Console (TC-Next)</h1>
+
+<p><strong>面向 Windows 平台的轻量级、零侵入多引擎游戏实时翻译与运行态修改控制台</strong></p>
+
+<p>
+  <a href="https://github.com/Deepseaon/TranslateConsole-Next/releases">
+    <img src="https://img.shields.io/badge/Releases-Download-F38020?style=flat-square&logo=github&logoColor=white" alt="Releases" />
+  </a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0F172A?style=flat-square" alt="Platform" />
+  <img src="https://img.shields.io/badge/Stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20React-1E293B?style=flat-square" alt="Stack" />
+  <img src="https://img.shields.io/badge/Engines-7%2B%20Supported-16A34A?style=flat-square" alt="Engines" />
+  <img src="https://img.shields.io/badge/Deploy-3--File%20Portable-2563EB?style=flat-square" alt="Portable" />
 </p>
 
-# Trans Console (TC-Next)
-
-**Trans Console (TC-Next)** 是一款面向 Windows 平台的轻量级、多引擎游戏实时翻译与运行态修改控制台，基于 **Tauri v2 + Rust + React + Tailwind CSS** 构建，提供**零侵入挂载、高并发实时/预翻译、游戏内主线程修改器与一键无损还原**的一体化体验。
-
-<p align="center">
-  <img src="./assets/poster.jpg" alt="Trans Console (TC-Next) Visual Overview" width="100%" />
+<p>
+  <a href="https://github.com/Deepseaon/TranslateConsole-Next/releases">下载发行版</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#核心特性">核心特性</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#引擎兼容矩阵">引擎兼容</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#安装与运行">快速上手</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#从源码构建">从源码构建</a>
 </p>
 
----
+<br />
+
+<img src="./assets/banner.svg" alt="Trans Console Animated Banner" width="100%" />
+
+</div>
+
+<br />
 
 ## 核心特性
 
@@ -63,26 +87,18 @@
 
 ---
 
-## 目录结构
+## 视觉概览
 
-```text
-├── src/                        # React + TypeScript + Tailwind CSS v4 前端控制台
-├── src-tauri/                  # Tauri v2 + Rust 后端（WS 服务、SQLite 缓存、引擎探测、翻译调度与内存扫描）
-└── plugins/                    # 按引擎拆分的轻量级运行时桥接与 Hook 组件
-    ├── rpgmaker-mv-mz/         # RPG Maker MV / MZ / NW.js 桥接脚本
-    ├── native-hooks/           # RGSS / WOLF RPG / Kirikiri 32 & 64 位原生 Hook (C++)
-    ├── native-injector/        # 32 位进程注入助手 (C++)
-    ├── unity/                  # Unity Mono (BepInEx) 插件 (C#)
-    ├── unity-il2cpp/           # Unity IL2CPP (BepInEx 6) 插件 (C#)
-    └── renpy/                  # Ren'Py (Py2/Py3) 实时 Hook 脚本
-```
+<p align="center">
+  <img src="./assets/poster.jpg" alt="Trans Console Visual Overview" width="96%" />
+</p>
 
 ---
 
 ## 安装与运行
 
 ### 绿色便携包（Windows 10 / 11 x64）
-无需安装 Node.js 或 Python（依赖系统自带 Edge WebView2 运行时），确保以下 3 个文件位于同一非系统受限目录即可直接运行：
+前往 [Releases](https://github.com/Deepseaon/TranslateConsole-Next/releases) 下载最新便携压缩包并解压至非系统受限目录，无需安装 Node.js 或 Python（依赖系统自带 Edge WebView2 运行时），包含以下 3 个核心文件即可运行：
 - `tc-next.exe` — 主程序（内置前端界面、Hook DLL 与脚本桥接组件）
 - `WebView2Loader.dll` — WebView2 运行时加载库
 - `tc-inject32.exe` — 32 位游戏进程注入助手
@@ -114,6 +130,23 @@ i686-w64-mingw32-g++ -shared -O2 -static -static-libgcc -static-libstdc++ \
 x86_64-w64-mingw32-g++ -shared -O2 -static -static-libgcc -static-libstdc++ \
   plugins/native-hooks/TCNativeHook.cpp -o plugins/native-hooks/TCNativeHook64.dll \
   -lws2_32 -lwinmm -lgdi32 -luser32
+```
+
+---
+
+## 目录结构
+
+```text
+├── src/                        # React + TypeScript + Tailwind CSS v4 前端控制台
+├── src-tauri/                  # Tauri v2 + Rust 后端（WS 服务、SQLite 缓存、引擎探测、翻译调度与内存扫描）
+├── plugins/                    # 按引擎拆分的轻量级运行时桥接与 Hook 组件
+│   ├── rpgmaker-mv-mz/         # RPG Maker MV / MZ / NW.js 桥接脚本
+│   ├── native-hooks/           # RGSS / WOLF RPG / Kirikiri 32 & 64 位原生 Hook (C++)
+│   ├── native-injector/        # 32 位进程注入助手 (C++)
+│   ├── unity/                  # Unity Mono (BepInEx) 插件 (C#)
+│   ├── unity-il2cpp/           # Unity IL2CPP (BepInEx 6) 插件 (C#)
+│   └── renpy/                  # Ren'Py (Py2/Py3) 实时 Hook 脚本
+└── assets/                     # README 展示素材
 ```
 
 ---
