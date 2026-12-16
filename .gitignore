@@ -1,0 +1,42 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+src-tauri/target/
+
+# Runtime & user data (never commit API keys or local caches)
+tc_data/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+config.json
+auth_token
+
+# C# plugin build caches (keep only the two minimal embedded Release DLLs)
+plugins/unity/obj/
+plugins/unity/bin/*
+!plugins/unity/bin/Release/
+plugins/unity/bin/Release/*
+!plugins/unity/bin/Release/net472/
+plugins/unity/bin/Release/net472/*
+!plugins/unity/bin/Release/net472/TCNextUnityPlugin.dll
+
+plugins/unity-il2cpp/obj/
+plugins/unity-il2cpp/bin/*
+!plugins/unity-il2cpp/bin/Release/
+plugins/unity-il2cpp/bin/Release/*
+!plugins/unity-il2cpp/bin/Release/net6.0/
+plugins/unity-il2cpp/bin/Release/net6.0/*
+!plugins/unity-il2cpp/bin/Release/net6.0/TCNextUnityIl2CppPlugin.dll
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+*.tmp
+*.tc_bak

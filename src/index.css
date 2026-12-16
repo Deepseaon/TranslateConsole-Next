@@ -1,0 +1,182 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --tc-bg: #111214;
+  --tc-surface-1: #16171a;
+  --tc-surface-2: #1b1d21;
+  --tc-surface-3: #22252a;
+  --tc-surface-hover: #262930;
+  --tc-border: #2c2f36;
+  --tc-border-strong: #3d414b;
+  --tc-text-primary: #f1f3f5;
+  --tc-text-secondary: #a1a7b3;
+  --tc-text-muted: #767d8a;
+  /* Cloudflare Brand Orange + Action Blue */
+  --tc-brand: #f38020;
+  --tc-brand-soft: rgba(243, 128, 32, 0.14);
+  --tc-accent: #2563eb;
+  --tc-accent-hover: #1d4ed8;
+  --tc-accent-fg: #60a5fa;
+  --tc-accent-soft: rgba(37, 99, 235, 0.14);
+  --tc-success: #22c55e;
+  --tc-success-soft: rgba(34, 197, 94, 0.12);
+  --tc-warn: #f59e0b;
+  --tc-warn-soft: rgba(245, 158, 11, 0.12);
+  --tc-danger: #ef4444;
+  --tc-danger-soft: rgba(239, 68, 68, 0.12);
+  --tc-shadow-card: none;
+  --tc-scrollbar: #343842;
+  --tc-scrollbar-hover: #494f5d;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --tc-bg: #f6f7f9;
+  --tc-surface-1: #ffffff;
+  --tc-surface-2: #ffffff;
+  --tc-surface-3: #f4f5f7;
+  --tc-surface-hover: #eef0f4;
+  --tc-border: #d9dde3;
+  --tc-border-strong: #b8bfc9;
+  --tc-text-primary: #1d1f21;
+  --tc-text-secondary: #525866;
+  --tc-text-muted: #6e7582;
+  /* Cloudflare Signature Light Palette */
+  --tc-brand: #f38020;
+  --tc-brand-soft: rgba(243, 128, 32, 0.11);
+  --tc-accent: #0051c3;
+  --tc-accent-hover: #003e99;
+  --tc-accent-fg: #0051c3;
+  --tc-accent-soft: rgba(0, 81, 195, 0.08);
+  --tc-success: #1a7f37;
+  --tc-success-soft: rgba(26, 127, 55, 0.09);
+  --tc-warn: #b45309;
+  --tc-warn-soft: rgba(180, 83, 9, 0.09);
+  --tc-danger: #cf222e;
+  --tc-danger-soft: rgba(207, 34, 46, 0.09);
+  --tc-shadow-card: 0 1px 2px rgba(16, 24, 40, 0.04);
+  --tc-scrollbar: #c7cdd6;
+  --tc-scrollbar-hover: #9fa8b5;
+}
+
+@layer base {
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    background-color: var(--tc-bg);
+    color: var(--tc-text-primary);
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Cloudflare 风格锐利扁平容器（6px 圆角 + 1px 精准描边，无多余阴影与渐变） */
+.tc-card {
+  background-color: var(--tc-surface-2);
+  border: 1px solid var(--tc-border);
+  box-shadow: var(--tc-shadow-card);
+  border-radius: 6px;
+}
+
+.tc-card-inset {
+  background-color: var(--tc-surface-3);
+  border: 1px solid var(--tc-border);
+  border-radius: 5px;
+}
+
+.tc-input {
+  background-color: var(--tc-surface-1);
+  border: 1px solid var(--tc-border);
+  color: var(--tc-text-primary);
+  border-radius: 5px;
+  outline: none;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.tc-input::placeholder {
+  color: var(--tc-text-muted);
+}
+
+.tc-input:hover:not(:focus):not(:disabled) {
+  border-color: var(--tc-border-strong);
+}
+
+.tc-input:focus {
+  border-color: var(--tc-accent);
+  box-shadow: 0 0 0 2px var(--tc-accent-soft);
+}
+
+.tc-btn-primary {
+  background-color: var(--tc-accent);
+  color: #ffffff;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  font-weight: 500;
+  transition: background-color 0.12s ease, opacity 0.12s ease;
+}
+
+.tc-btn-primary:hover:not(:disabled) {
+  background-color: var(--tc-accent-hover);
+}
+
+.tc-btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.tc-btn-secondary {
+  background-color: var(--tc-surface-1);
+  border: 1px solid var(--tc-border);
+  color: var(--tc-text-primary);
+  border-radius: 5px;
+  font-weight: 500;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.tc-btn-secondary:hover:not(:disabled) {
+  background-color: var(--tc-surface-hover);
+  border-color: var(--tc-border-strong);
+}
+
+.tc-btn-secondary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.tc-btn-danger {
+  background-color: var(--tc-surface-1);
+  border: 1px solid var(--tc-danger);
+  color: var(--tc-danger);
+  border-radius: 5px;
+  font-weight: 500;
+  transition: background-color 0.12s ease;
+}
+
+.tc-btn-danger:hover:not(:disabled) {
+  background-color: var(--tc-danger-soft);
+}
+
+/* 极简高效滚动条 */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--tc-scrollbar);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--tc-scrollbar-hover);
+}
