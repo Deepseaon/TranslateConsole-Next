@@ -9,6 +9,7 @@ import {
   FolderOpen,
   Layers,
   Pause,
+  PenLine,
   Play,
   Plus,
   RefreshCw,
@@ -19,7 +20,13 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { AuditSummary, LiveTranslateMode, PretranslateProgress, ScanSummary } from "../bridge";
+import {
+  AuditSummary,
+  LiveTranslateMode,
+  PolishProgress,
+  PretranslateProgress,
+  ScanSummary,
+} from "../bridge";
 import { TranslationEntry, TranslatorConfig } from "../types";
 
 interface TranslatorViewProps {
@@ -51,6 +58,10 @@ interface TranslatorViewProps {
   onOpenAppDataDir?: () => void;
   extractingGlossary?: boolean;
   onAgentExtractGlossary?: () => void;
+  polishing?: boolean;
+  polishProgress?: PolishProgress | null;
+  onAgentPolishCache?: () => void;
+  onCancelAgentTask?: () => void;
   auditSummary?: AuditSummary | null;
   fixingAudit?: boolean;
   onAgentAuditCache?: () => void;
@@ -123,6 +134,10 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
   onOpenAppDataDir,
   extractingGlossary,
   onAgentExtractGlossary,
+  polishing,
+  polishProgress,
+  onAgentPolishCache,
+  onCancelAgentTask,
   auditSummary,
   fixingAudit,
   onAgentAuditCache,
@@ -258,20 +273,32 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={!gameDir || Boolean(scanning) || Boolean(pretranslateProgress)}
-            onClick={() => gameDir && onScanTexts(gameDir)}
-            className="tc-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
-          >
-            <Layers className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
-            {scanning ? "扫描中..." : "扫描全量文本"}
-          </button>
+          {scanning ? (
+            <button
+              type="button"
+              onClick={onCancelAgentTask}
+              title="立即停止全量文本扫描"
+              className="tc-btn-danger inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+            >
+              <Square className="h-3.5 w-3.5" />
+              停止扫描
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!gameDir || Boolean(pretranslateProgress) || Boolean(polishing)}
+              onClick={() => gameDir && onScanTexts(gameDir)}
+              className="tc-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              扫描全量文本
+            </button>
+          )}
 
           {scanSummary && !pretranslateProgress && (
             <button
               type="button"
-              disabled={scanSummary.missingCount === 0}
+              disabled={scanSummary.missingCount === 0 || Boolean(polishing)}
               onClick={onStartPretranslate}
               className="inline-flex items-center gap-1.5 rounded-[5px] bg-[var(--tc-brand)] px-3 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-45"
             >
@@ -289,27 +316,70 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
               className="tc-btn-danger inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
             >
               <Square className="h-3.5 w-3.5" />
-              暂停任务
+              停止预翻译
             </button>
           )}
 
-          {onAgentExtractGlossary && (
-            <button
-              type="button"
-              disabled={Boolean(extractingGlossary) || Boolean(pretranslateProgress)}
-              onClick={onAgentExtractGlossary}
-              title="勘探 Agent：自动抽样分析本游戏高频人名/地名/道具名并统一加入术语表"
-              className="tc-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
-            >
-              <Compass className={`h-3.5 w-3.5 ${extractingGlossary ? "animate-spin" : ""}`} />
-              {extractingGlossary ? "勘探术语中..." : "AI 术语勘探"}
-            </button>
-          )}
+          {onAgentExtractGlossary &&
+            (extractingGlossary ? (
+              <button
+                type="button"
+                onClick={onCancelAgentTask}
+                title="立即中止正在运行的 AI 术语勘探任务"
+                className="tc-btn-danger inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+              >
+                <Square className="h-3.5 w-3.5" />
+                停止勘探
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={
+                  Boolean(pretranslateProgress) || Boolean(polishing) || Boolean(fixingAudit)
+                }
+                onClick={onAgentExtractGlossary}
+                title="勘探 Agent：自动抽样分析本游戏高频人名/地名/道具名并统一加入术语表（使用润色/审校专用模型，未指定则跟随主模型）"
+                className="tc-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+              >
+                <Compass className="h-3.5 w-3.5" />
+                AI 术语勘探
+              </button>
+            ))}
+
+          {onAgentPolishCache &&
+            (polishing ? (
+              <button
+                type="button"
+                onClick={onCancelAgentTask}
+                title="立即停止二阶段 AI 润色（已完成批次会自动保留）"
+                className="tc-btn-danger inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+              >
+                <Square className="h-3.5 w-3.5" />
+                {polishProgress
+                  ? `停止润色 (${polishProgress.done}/${polishProgress.total})`
+                  : "停止润色"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={
+                  Boolean(pretranslateProgress) ||
+                  Boolean(extractingGlossary) ||
+                  Boolean(fixingAudit)
+                }
+                onClick={onAgentPolishCache}
+                title="二阶段独立 AI 润色：使用设置中指定的独立润色模型，对当前已缓存译文做二次文风精修并写回"
+                className="tc-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+              >
+                <PenLine className="h-3.5 w-3.5" />
+                AI 润色
+              </button>
+            ))}
 
           {onAgentAuditCache && (
             <button
               type="button"
-              disabled={Boolean(fixingAudit) || Boolean(pretranslateProgress)}
+              disabled={Boolean(fixingAudit) || Boolean(pretranslateProgress) || Boolean(polishing)}
               onClick={onAgentAuditCache}
               title="毫秒级规则质检：筛查残留日文、术语不统一、控制符异常与拒答残留"
               className="tc-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
@@ -426,6 +496,29 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
         </div>
       )}
 
+      {polishing && (
+        <section className="tc-card flex flex-wrap items-center justify-between gap-3 border-l-[3px] border-l-[var(--tc-brand)] px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="font-semibold text-[var(--tc-text-primary)]">
+              二阶段 AI 润色运行中
+            </span>
+            <span className="font-mono text-[11px] text-[var(--tc-text-secondary)]">
+              {polishProgress
+                ? `进度 ${polishProgress.done} / ${polishProgress.total} · 已精修更新 ${polishProgress.polished} 条`
+                : "正在加载待润色缓存并连接润色模型..."}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onCancelAgentTask}
+            className="tc-btn-danger inline-flex items-center gap-1.5 px-2.5 py-1 text-xs"
+          >
+            <Square className="h-3 w-3" />
+            立即停止
+          </button>
+        </section>
+      )}
+
       {auditSummary && (
         <section className="tc-card flex flex-wrap items-center justify-between gap-3 border-l-[3px] border-l-[var(--tc-accent)] px-4 py-2.5 text-xs">
           <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
@@ -463,19 +556,27 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
             )}
           </div>
           <div className="flex items-center gap-2">
-            {auditSummary.totalIssues > 0 && onAgentFixAudited && (
-              <button
-                type="button"
-                disabled={Boolean(fixingAudit)}
-                onClick={onAgentFixAudited}
-                className="tc-btn-primary inline-flex items-center gap-1.5 px-3 py-1 text-xs"
-              >
-                <RefreshCw className={`h-3 w-3 ${fixingAudit ? "animate-spin" : ""}`} />
-                {fixingAudit
-                  ? "审校修复中..."
-                  : `审校 Agent 定向修复 (${Math.min(auditSummary.totalIssues, 80)})`}
-              </button>
-            )}
+            {auditSummary.totalIssues > 0 &&
+              onAgentFixAudited &&
+              (fixingAudit ? (
+                <button
+                  type="button"
+                  onClick={onCancelAgentTask}
+                  className="tc-btn-danger inline-flex items-center gap-1.5 px-3 py-1 text-xs"
+                >
+                  <Square className="h-3 w-3" />
+                  停止修复
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onAgentFixAudited}
+                  className="tc-btn-primary inline-flex items-center gap-1.5 px-3 py-1 text-xs"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  {`审校 Agent 定向修复 (${Math.min(auditSummary.totalIssues, 80)})`}
+                </button>
+              ))}
             {onDismissAudit && (
               <button
                 type="button"

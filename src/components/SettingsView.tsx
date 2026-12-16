@@ -1,20 +1,25 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Trash2,
+  X,
 } from "lucide-react";
+import { fetchLlmModels } from "../bridge";
 import { LlmProfile, ProviderKind, TranslatorConfig } from "../types";
 
 interface SettingsViewProps {
   config: TranslatorConfig;
   setConfig: (next: TranslatorConfig) => void;
-  onSaveConfig: (next: TranslatorConfig) => void;
+  onSaveConfig: (next: TranslatorConfig, silent?: boolean) => void;
   onTestTranslation: (sample: string) => Promise<string>;
 }
 
@@ -81,52 +86,166 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [testLatency, setTestLatency] = useState<number | null>(null);
   const [testing, setTesting] = useState(false);
   const [showPromptPreview, setShowPromptPreview] = useState(false);
+  const [dirty, setDirty] = useState(false);
+
+  // 拉取模型列表状态
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [modelFilter, setModelFilter] = useState("");
+  const [fetchModelError, setFetchModelError] = useState<string | null>(null);
+
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const pendingSaveRef = useRef<TranslatorConfig | null>(null);
+  const onSaveRef = useRef(onSaveConfig);
+  onSaveRef.current = onSaveConfig;
+
+  const scheduleAutoSave = (next: TranslatorConfig) => {
+    setDirty(true);
+    pendingSaveRef.current = next;
+    if (autoSaveTimerRef.current) {
+      window.clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      pendingSaveRef.current = null;
+      onSaveRef.current(next, true);
+      setDirty(false);
+    }, 650);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (autoSaveTimerRef.current) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      if (pendingSaveRef.current) {
+        const toFlush = pendingSaveRef.current;
+        pendingSaveRef.current = null;
+        onSaveRef.current(toFlush, true);
+      }
+    };
+  }, []);
 
   const activeLlm =
     config.llmProfiles.find((p) => p.id === config.activeLlmId) ??
     config.llmProfiles[0];
 
+  // 切换方案时清理上一个端点的拉取列表提示
+  useEffect(() => {
+    setModelPickerOpen(false);
+    setFetchModelError(null);
+  }, [activeLlm?.id]);
+
+  const applyConfigEdit = (next: TranslatorConfig, immediateSave = false) => {
+    setConfig(next);
+    if (immediateSave) {
+      if (autoSaveTimerRef.current) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      pendingSaveRef.current = null;
+      onSaveConfig(next, false);
+      setDirty(false);
+    } else {
+      scheduleAutoSave(next);
+    }
+  };
+
   const updateActiveLlm = (patch: Partial<LlmProfile>) => {
     if (!activeLlm) return;
-    setConfig({
+    const next: TranslatorConfig = {
       ...config,
       llmProfiles: config.llmProfiles.map((p) =>
         p.id === activeLlm.id ? { ...p, ...patch } : p
       ),
-    });
+    };
+    applyConfigEdit(next, false);
   };
 
   const handleAddProfile = () => {
     const id = `llm-${Date.now()}`;
+    const idx = config.llmProfiles.length + 1;
     const created: LlmProfile = {
       id,
-      name: "新自定义模型配置",
-      baseUrl: "http://127.0.0.1:11434/v1",
+      name: `自定义模型配置 ${idx}`,
+      baseUrl: "https://api.openai.com/v1",
       apiKey: "",
-      model: "qwen2.5:7b",
+      model: "gpt-4o-mini",
       systemPrompt: activeLlm?.systemPrompt || PROMPT_PRESETS[0].prompt,
       customPrompt: activeLlm?.customPrompt || "",
       temperature: 0.3,
       batchSize: 30,
       concurrency: 6,
     };
-    setConfig({
-      ...config,
-      activeProvider: "openai_compatible",
-      activeLlmId: id,
-      llmProfiles: [...config.llmProfiles, created],
-    });
+    applyConfigEdit(
+      {
+        ...config,
+        activeProvider: "openai_compatible",
+        activeLlmId: id,
+        llmProfiles: [...config.llmProfiles, created],
+      },
+      true
+    );
+  };
+
+  const handleDuplicateProfile = () => {
+    if (!activeLlm) return;
+    const id = `llm-${Date.now()}`;
+    const cloned: LlmProfile = {
+      ...activeLlm,
+      id,
+      name: `${activeLlm.name} (副本)`,
+    };
+    applyConfigEdit(
+      {
+        ...config,
+        activeProvider: "openai_compatible",
+        activeLlmId: id,
+        llmProfiles: [...config.llmProfiles, cloned],
+      },
+      true
+    );
   };
 
   const handleDeleteProfile = (id: string) => {
     if (config.llmProfiles.length <= 1) return;
     const remaining = config.llmProfiles.filter((p) => p.id !== id);
-    setConfig({
-      ...config,
-      activeLlmId: remaining[0].id,
-      llmProfiles: remaining,
-    });
+    const nextActive = config.activeLlmId === id ? remaining[0].id : config.activeLlmId;
+    const nextPolish = config.polishLlmId === id ? "" : config.polishLlmId;
+    applyConfigEdit(
+      {
+        ...config,
+        activeLlmId: nextActive,
+        polishLlmId: nextPolish,
+        llmProfiles: remaining,
+      },
+      true
+    );
   };
+
+  const handleFetchModels = async () => {
+    if (!activeLlm) return;
+    setFetchingModels(true);
+    setFetchModelError(null);
+    try {
+      const list = await fetchLlmModels(activeLlm.baseUrl, activeLlm.apiKey);
+      setFetchedModels(list);
+      setModelFilter("");
+      setModelPickerOpen(true);
+    } catch (err) {
+      setFetchModelError(String(err));
+      setModelPickerOpen(true);
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
+  const filteredModels = useMemo(() => {
+    const q = modelFilter.trim().toLowerCase();
+    if (!q) return fetchedModels;
+    return fetchedModels.filter((m) => m.toLowerCase().includes(q));
+  }, [fetchedModels, modelFilter]);
 
   const appendCustomRule = (rule: string) => {
     if (!activeLlm) return;
@@ -172,14 +291,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             管理翻译渠道、API 端点参数、系统与自定义提示词流水线，所有配置默认保存在工作目录 <code className="font-mono">tc_data/</code>
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => onSaveConfig(config)}
-          className="tc-btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 text-xs"
-        >
-          <Save className="h-3.5 w-3.5" />
-          保存所有配置
-        </button>
+        <div className="flex items-center gap-2.5">
+          <span className="font-mono text-[11px] text-[var(--tc-text-muted)]">
+            {dirty ? "正在自动保存..." : "已同步至本地磁盘"}
+          </span>
+          <button
+            type="button"
+            onClick={() => applyConfigEdit(config, true)}
+            className="tc-btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 text-xs"
+          >
+            <Save className="h-3.5 w-3.5" />
+            立即保存配置
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
@@ -232,69 +356,99 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </section>
 
-          {config.activeProvider === "openai_compatible" ? (
-            <section className="tc-card overflow-hidden">
-              <div className="flex items-center justify-between border-b border-[var(--tc-border)] bg-[var(--tc-surface-3)]/50 px-4 py-2.5">
-                <span className="text-xs font-semibold text-[var(--tc-text-primary)]">
-                  AI 模型方案 ({config.llmProfiles.length})
-                </span>
+          <section className="tc-card overflow-hidden">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--tc-border)] bg-[var(--tc-surface-3)]/50 px-4 py-2.5">
+              <span className="text-xs font-semibold text-[var(--tc-text-primary)]">
+                已保存的大模型配置 ({config.llmProfiles.length})
+              </span>
+              <div className="flex items-center gap-1.5">
+                {activeLlm && (
+                  <button
+                    type="button"
+                    onClick={handleDuplicateProfile}
+                    title="复制当前配置（保留端点与 Key，方便只换模型另存一套）"
+                    className="tc-btn-secondary inline-flex items-center gap-1 px-2 py-0.5 text-[11px]"
+                  >
+                    <Copy className="h-3 w-3" />
+                    复制
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={handleAddProfile}
-                  className="tc-btn-secondary inline-flex items-center gap-1 px-2 py-0.5 text-[11px]"
+                  className="tc-btn-primary inline-flex items-center gap-1 px-2 py-0.5 text-[11px]"
                 >
                   <Plus className="h-3 w-3" />
                   新建
                 </button>
               </div>
+            </div>
 
-              <div className="divide-y divide-[var(--tc-border)]">
-                {config.llmProfiles.map((p) => {
-                  const selected = p.id === activeLlm?.id;
-                  return (
-                    <div
-                      key={p.id}
-                      onClick={() => {
-                        const next: TranslatorConfig = {
+            <div className="divide-y divide-[var(--tc-border)]">
+              {config.llmProfiles.map((p) => {
+                const isMain =
+                  config.activeProvider === "openai_compatible" && p.id === activeLlm?.id;
+                const isPolish = Boolean(config.polishLlmId && config.polishLlmId === p.id);
+                const selected = p.id === activeLlm?.id;
+                return (
+                  <div
+                    key={p.id}
+                    onClick={() => {
+                      applyConfigEdit(
+                        {
                           ...config,
                           activeProvider: "openai_compatible",
                           activeLlmId: p.id,
-                        };
-                        setConfig(next);
-                        onSaveConfig(next);
-                      }}
-                      className={`group flex cursor-pointer items-center justify-between border-l-[3px] px-4 py-2.5 transition-colors duration-100 ${
-                        selected
-                          ? "border-l-[var(--tc-accent)] bg-[var(--tc-accent-soft)]"
-                          : "border-l-transparent hover:bg-[var(--tc-surface-hover)]"
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-medium text-[var(--tc-text-primary)]">
-                          {p.name}
-                        </div>
-                        <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--tc-text-muted)]">
-                          {p.model} · batch {p.batchSize} · ×{p.concurrency}
-                        </div>
+                        },
+                        true
+                      );
+                    }}
+                    className={`group flex cursor-pointer items-center justify-between border-l-[3px] px-4 py-2.5 transition-colors duration-100 ${
+                      selected
+                        ? "border-l-[var(--tc-accent)] bg-[var(--tc-accent-soft)]"
+                        : "border-l-transparent hover:bg-[var(--tc-surface-hover)]"
+                    }`}
+                  >
+                    <div className="min-w-0 pr-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-xs font-medium text-[var(--tc-text-primary)]">
+                          {p.name || "(未命名配置)"}
+                        </span>
+                        {isMain && (
+                          <span className="rounded border border-[var(--tc-accent)]/40 bg-[var(--tc-accent-soft)] px-1 py-0 text-[10px] font-medium text-[var(--tc-accent-fg)]">
+                            主翻译
+                          </span>
+                        )}
+                        {isPolish && (
+                          <span className="rounded border border-[var(--tc-brand)]/40 bg-[var(--tc-brand-soft)] px-1 py-0 text-[10px] font-medium text-[var(--tc-brand)]">
+                            润色/审校
+                          </span>
+                        )}
                       </div>
-                      {config.llmProfiles.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleDeleteProfile(p.id);
-                          }}
-                          className="rounded p-1 text-[var(--tc-text-muted)] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--tc-danger-soft)] hover:text-[var(--tc-danger)]"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
+                      <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--tc-text-muted)]">
+                        {p.model || "未填模型"} · batch {p.batchSize} · ×{p.concurrency}
+                      </div>
                     </div>
-                  );
-                })}
-              </div>
-            </section>
-          ) : (
+                    {config.llmProfiles.length > 1 && (
+                      <button
+                        type="button"
+                        title="删除此配置"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteProfile(p.id);
+                        }}
+                        className="rounded p-1 text-[var(--tc-text-muted)] opacity-60 transition-opacity hover:bg-[var(--tc-danger-soft)] hover:text-[var(--tc-danger)] hover:opacity-100"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {config.activeProvider !== "openai_compatible" && (
             <section className="tc-card p-4 text-xs">
               <div className="font-semibold text-[var(--tc-text-primary)]">
                 {config.activeProvider === "bing_free"
@@ -302,7 +456,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   : "Google 免费直连说明"}
               </div>
               <p className="mt-1.5 leading-relaxed text-[var(--tc-text-secondary)]">
-                免 API Key 开箱即用，内置批量打包提速与自动重连。若需提示词自定义、人设设定和上下文润色，请切回“OpenAI / DeepSeek / 本地模型”。
+                免 API Key 开箱即用。上方已保存的大模型配置仍可作为「润色 / 审校 / 术语勘探」专用模型单独选用。
               </p>
             </section>
           )}
@@ -329,13 +483,88 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       />
                     </Field>
                     <Field label="模型标识 (Model)">
-                      <input
-                        value={activeLlm.model}
-                        onChange={(e) => updateActiveLlm({ model: e.target.value })}
-                        placeholder="gpt-4o-mini / deepseek-chat / qwen2.5:7b"
-                        className="tc-input w-full px-3 py-1.5 font-mono text-xs"
-                      />
+                      <div className="flex gap-1.5">
+                        <input
+                          value={activeLlm.model}
+                          onChange={(e) => updateActiveLlm({ model: e.target.value })}
+                          placeholder="gpt-4o-mini / deepseek-chat / qwen2.5:7b"
+                          className="tc-input min-w-0 flex-1 px-3 py-1.5 font-mono text-xs"
+                        />
+                        <button
+                          type="button"
+                          disabled={fetchingModels || !activeLlm.baseUrl.trim()}
+                          onClick={handleFetchModels}
+                          title="从当前 API Base URL 的 /models 接口直接拉取可用模型列表"
+                          className="tc-btn-secondary inline-flex shrink-0 items-center gap-1 px-2.5 py-1.5 text-[11px]"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${fetchingModels ? "animate-spin" : ""}`} />
+                          {fetchingModels ? "拉取中" : "拉取模型"}
+                        </button>
+                      </div>
                     </Field>
+                    {modelPickerOpen && (
+                      <div className="tc-card-inset space-y-2 p-3 sm:col-span-2">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="font-medium text-[var(--tc-text-primary)]">
+                            {fetchModelError
+                              ? "拉取模型失败"
+                              : `已拉取 ${fetchedModels.length} 个可用模型（点击即可填入）`}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setModelPickerOpen(false)}
+                            className="rounded p-0.5 text-[var(--tc-text-muted)] hover:text-[var(--tc-text-primary)]"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        {fetchModelError ? (
+                          <div className="text-[11px] text-[var(--tc-danger)]">
+                            {fetchModelError}
+                          </div>
+                        ) : (
+                          <>
+                            <div className="relative">
+                              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--tc-text-muted)]" />
+                              <input
+                                value={modelFilter}
+                                onChange={(e) => setModelFilter(e.target.value)}
+                                placeholder="搜索模型名称（如 flash / deepseek / gpt-4o / qwen）..."
+                                className="tc-input w-full py-1 pr-2.5 pl-8 font-mono text-xs"
+                              />
+                            </div>
+                            <div className="flex max-h-44 flex-wrap gap-1.5 overflow-y-auto pt-0.5">
+                              {filteredModels.length === 0 ? (
+                                <span className="text-[11px] text-[var(--tc-text-muted)]">
+                                  没有匹配的模型
+                                </span>
+                              ) : (
+                                filteredModels.slice(0, 120).map((mid) => {
+                                  const isCur = activeLlm.model === mid;
+                                  return (
+                                    <button
+                                      key={mid}
+                                      type="button"
+                                      onClick={() => {
+                                        updateActiveLlm({ model: mid });
+                                        setModelPickerOpen(false);
+                                      }}
+                                      className={`rounded-[4px] border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                                        isCur
+                                          ? "border-[var(--tc-brand)] bg-[var(--tc-brand-soft)] font-medium text-[var(--tc-brand)]"
+                                          : "border-[var(--tc-border)] bg-[var(--tc-surface-1)] text-[var(--tc-text-secondary)] hover:border-[var(--tc-accent)] hover:text-[var(--tc-text-primary)]"
+                                      }`}
+                                    >
+                                      {mid}
+                                    </button>
+                                  );
+                                })
+                              )}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
                     <Field label="API Base URL">
                       <input
                         value={activeLlm.baseUrl}
@@ -358,14 +587,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <input
                           value={config.sourceLang}
                           onChange={(e) =>
-                            setConfig({ ...config, sourceLang: e.target.value })
+                            applyConfigEdit({ ...config, sourceLang: e.target.value })
                           }
                           className="tc-input w-1/2 px-3 py-1.5 font-mono text-xs"
                         />
                         <input
                           value={config.targetLang}
                           onChange={(e) =>
-                            setConfig({ ...config, targetLang: e.target.value })
+                            applyConfigEdit({ ...config, targetLang: e.target.value })
                           }
                           className="tc-input w-1/2 px-3 py-1.5 font-mono text-xs"
                         />
@@ -410,7 +639,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <select
                         value={config.polishStyle || "light_novel"}
                         onChange={(e) =>
-                          setConfig({
+                          applyConfigEdit({
                             ...config,
                             polishStyle: e.target.value as TranslatorConfig["polishStyle"],
                           })
@@ -423,11 +652,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <option value="wuxia">古风武侠（典雅凝练）</option>
                       </select>
                     </Field>
+                    <Field label="独立润色 / 审校 / 术语模型（可与主翻译分离）">
+                      <select
+                        value={config.polishLlmId || ""}
+                        onChange={(e) =>
+                          applyConfigEdit(
+                            { ...config, polishLlmId: e.target.value },
+                            true
+                          )
+                        }
+                        className="tc-input w-full px-3 py-1.5 text-xs"
+                      >
+                        <option value="">跟随主翻译模型（默认）</option>
+                        {config.llmProfiles.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} ({p.model || "未填模型"})
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
                     <Field label="简繁后处理">
                       <select
                         value={config.zhConvert || "none"}
                         onChange={(e) =>
-                          setConfig({
+                          applyConfigEdit({
                             ...config,
                             zhConvert: e.target.value as TranslatorConfig["zhConvert"],
                           })
@@ -439,6 +687,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <option value="t2s">自动转为简体中文</option>
                       </select>
                     </Field>
+                    <div className="flex items-end pb-1 text-[11px] leading-relaxed text-[var(--tc-text-muted)]">
+                      提示：实时/批量翻译默认由主模型一步产出；「AI 润色」「AI 术语勘探」「审校修复」会优先调用上方独立的润色/审校模型。
+                    </div>
                   </div>
 
                   <label className="flex cursor-pointer items-center justify-between rounded-[5px] border border-[var(--tc-border)] bg-[var(--tc-surface-3)]/50 px-3.5 py-2 text-xs">
@@ -449,7 +700,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       type="checkbox"
                       checked={config.protectPlaceholders}
                       onChange={(e) =>
-                        setConfig({
+                        applyConfigEdit({
                           ...config,
                           protectPlaceholders: e.target.checked,
                         })
@@ -613,11 +864,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       />
                     </div>
                   </Field>
+                  <Field label="独立润色 / 审校 / 术语模型（免费通道也可外挂大模型精修）">
+                    <select
+                      value={config.polishLlmId || ""}
+                      onChange={(e) =>
+                        applyConfigEdit(
+                          { ...config, polishLlmId: e.target.value },
+                          true
+                        )
+                      }
+                      className="tc-input w-full px-3 py-1.5 text-xs"
+                    >
+                      <option value="">不指定</option>
+                      {config.llmProfiles.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({p.model || "未填模型"})
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
                   <Field label="简繁后处理">
                     <select
                       value={config.zhConvert || "none"}
                       onChange={(e) =>
-                        setConfig({
+                        applyConfigEdit({
                           ...config,
                           zhConvert: e.target.value as TranslatorConfig["zhConvert"],
                         })

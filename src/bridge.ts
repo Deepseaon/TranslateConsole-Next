@@ -387,12 +387,56 @@ export async function agentAuditCache(gameId: string): Promise<AuditSummary> {
   return invoke<AuditSummary>("agent_audit_cache", { gameId });
 }
 
+export interface AuditFixResult {
+  fixed: number;
+  cancelled: boolean;
+}
+
+export interface PolishSummary {
+  polished: number;
+  total: number;
+  cancelled: boolean;
+  modelUsed: string;
+}
+
+export interface PolishProgress {
+  done: number;
+  total: number;
+  polished: number;
+}
+
+export async function fetchLlmModels(
+  baseUrl: string,
+  apiKey: string
+): Promise<string[]> {
+  if (!isTauri()) return ["gpt-4o-mini", "deepseek-chat", "gemini-2.5-flash"];
+  return invoke<string[]>("fetch_llm_models", { baseUrl, apiKey });
+}
+
+export async function cancelAgentTask(): Promise<void> {
+  if (!isTauri()) return;
+  return invoke("cancel_agent_task");
+}
+
 export async function agentFixAudited(
   gameId: string,
   issues: AuditIssue[]
-): Promise<number> {
-  if (!isTauri()) return 0;
-  return invoke<number>("agent_fix_audited", { gameId, issues });
+): Promise<AuditFixResult> {
+  if (!isTauri()) return { fixed: 0, cancelled: false };
+  return invoke<AuditFixResult>("agent_fix_audited", { gameId, issues });
+}
+
+export async function agentPolishCache(
+  gameId: string,
+  maxEntries?: number
+): Promise<PolishSummary> {
+  if (!isTauri()) {
+    return { polished: 0, total: 0, cancelled: false, modelUsed: "preview" };
+  }
+  return invoke<PolishSummary>("agent_polish_cache", {
+    gameId,
+    maxEntries: maxEntries ?? null,
+  });
 }
 
 export async function getDiagnosticReport(
@@ -484,6 +528,7 @@ export async function subscribeEvents(handlers: {
   onModNotice?: (notice: { kind?: string; message?: string }) => void;
   onLiveMode?: (mode: LiveTranslateMode) => void;
   onPretranslateProgress?: (p: PretranslateProgress) => void;
+  onPolishProgress?: (p: PolishProgress) => void;
   onDebugLog?: (entry: DebugLogEntry) => void;
 }): Promise<() => void> {
   if (!isTauri()) return () => {};
@@ -540,6 +585,14 @@ export async function subscribeEvents(handlers: {
       await listen<PretranslateProgress>(
         "pretranslate:progress",
         (ev) => pcb(ev.payload)
+      )
+    );
+  }
+  if (handlers.onPolishProgress) {
+    const pp = handlers.onPolishProgress;
+    unlisteners.push(
+      await listen<PolishProgress>("agent:polishProgress", (ev) =>
+        pp(ev.payload)
       )
     );
   }

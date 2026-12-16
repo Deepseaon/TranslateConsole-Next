@@ -46,6 +46,7 @@ export interface LlmProfile {
 export interface TranslatorConfig {
   activeProvider: ProviderKind;
   activeLlmId: string;
+  polishLlmId?: string;
   llmProfiles: LlmProfile[];
   sourceLang: string;
   targetLang: string;

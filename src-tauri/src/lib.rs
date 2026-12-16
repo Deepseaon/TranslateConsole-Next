@@ -756,10 +756,28 @@ async fn scan_static_texts(
     engine: Option<EngineKind>,
     game_id: Option<String>,
 ) -> Result<ScanSummary, String> {
+    state.agent_cancel.store(false, Ordering::Relaxed);
     let gid = game_id.unwrap_or_else(|| compute_game_id(std::path::Path::new(&game_dir)));
     let target_lang = state.config.read().await.target_lang.clone();
 
-    let (mut texts, source) = match extract_game_static_texts(&game_dir, exe_path.as_deref(), engine.as_ref()) {
+    let scan_game_dir = game_dir.clone();
+    let scan_exe = exe_path.clone();
+    let scan_engine = engine.clone();
+    let static_res = tokio::select! {
+        res = tokio::task::spawn_blocking(move || {
+            extract_game_static_texts(&scan_game_dir, scan_exe.as_deref(), scan_engine.as_ref())
+        }) => {
+            res.map_err(|e| format!("扫描线程异常: {e}"))?
+        }
+        _ = state.agent_cancel_notify.notified() => {
+            return Err("CANCELLED".to_string());
+        }
+    };
+    if state.agent_cancel.load(Ordering::Relaxed) {
+        return Err("CANCELLED".to_string());
+    }
+
+    let (mut texts, source) = match static_res {
         Ok(list) => (list, "static".to_string()),
         Err(err) if err.starts_with("PACKED_NEEDS_RUNTIME:") => {
             // 若封包游戏已启动并连上 WS 桥接，直接通过游戏内透明虚拟文件系统提取全量文本！
@@ -775,11 +793,24 @@ async fn scan_static_texts(
                     "params": {}
                 });
                 let _ = tx.send(rpc.to_string());
-                match tokio::time::timeout(std::time::Duration::from_secs(20), os_rx).await {
-                    Ok(Ok(runtime_texts)) if !runtime_texts.is_empty() => {
-                        (runtime_texts, "runtime_packed".to_string())
+                tokio::select! {
+                    res = tokio::time::timeout(std::time::Duration::from_secs(20), os_rx) => {
+                        if state.agent_cancel.load(Ordering::Relaxed) {
+                            return Err("CANCELLED".to_string());
+                        }
+                        match res {
+                            Ok(Ok(runtime_texts)) if !runtime_texts.is_empty() => {
+                                (runtime_texts, "runtime_packed".to_string())
+                            }
+                            _ => return Err(err.trim_start_matches("PACKED_NEEDS_RUNTIME:").trim().to_string()),
+                        }
                     }
-                    _ => return Err(err.trim_start_matches("PACKED_NEEDS_RUNTIME:").trim().to_string()),
+                    _ = state.agent_cancel_notify.notified() => {
+                        if let Ok(mut guard) = state.runtime_scan_tx.lock() {
+                            guard.take();
+                        }
+                        return Err("CANCELLED".to_string());
+                    }
                 }
             } else {
                 return Err(err.trim_start_matches("PACKED_NEEDS_RUNTIME:").trim().to_string());
@@ -1088,6 +1119,91 @@ async fn clear_game_cache(
     state.cache.clear_game(&game_id)
 }
 
+#[tauri::command]
+async fn fetch_llm_models(
+    state: State<'_, Arc<AppSharedState>>,
+    base_url: String,
+    api_key: String,
+) -> Result<Vec<String>, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("请先填写 API Base URL".to_string());
+    }
+    let endpoint = format!("{base}/models");
+    let mut req = state
+        .http
+        .get(&endpoint)
+        .timeout(std::time::Duration::from_secs(15));
+    if !api_key.trim().is_empty() {
+        req = req.bearer_auth(api_key.trim());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("拉取模型列表失败 ({endpoint}): {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(format!("模型列表接口返回 {status}: {txt}"));
+    }
+    let payload: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析模型列表 JSON 失败: {e}"))?;
+
+    let mut models: Vec<String> = Vec::new();
+    // 1. 标准 OpenAI 兼容格式: { "data": [ { "id": "..." } ] }
+    if let Some(arr) = payload.get("data").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                let id = id.trim();
+                if !id.is_empty() {
+                    models.push(id.to_string());
+                }
+            }
+        }
+    }
+    // 2. 兼容 Ollama / 非标准格式: { "models": [ { "name": "..." } ] }
+    if models.is_empty() {
+        if let Some(arr) = payload.get("models").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(id) = item
+                    .get("id")
+                    .or_else(|| item.get("name"))
+                    .and_then(|v| v.as_str())
+                {
+                    let id = id.trim();
+                    if !id.is_empty() {
+                        models.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    models.sort();
+    models.dedup();
+    if models.is_empty() {
+        return Err("接口返回成功，但未在响应中解析到可用模型 ID".to_string());
+    }
+    Ok(models)
+}
+
+#[tauri::command]
+async fn cancel_agent_task(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    state.agent_cancel.store(true, Ordering::Relaxed);
+    state.agent_cancel_notify.notify_waiters();
+    if let Ok(mut guard) = state.runtime_scan_tx.lock() {
+        let _ = guard.take();
+    }
+    state
+        .logger
+        .info(Some(&app), "AGENT", "用户手动停止当前扫描 / Agent 任务");
+    Ok(())
+}
+
 /// 勘探 Agent：从扫描文本或已缓存文本中自动提取本游戏专有名词术语表与人设摘要，并自动合并保存
 #[tauri::command]
 async fn agent_extract_glossary(
@@ -1095,6 +1211,7 @@ async fn agent_extract_glossary(
     game_id: String,
     texts: Vec<String>,
 ) -> Result<agent::GlossaryExtractResult, String> {
+    state.agent_cancel.store(false, Ordering::Relaxed);
     let config = state.config.read().await.clone();
     let source_texts = if texts.is_empty() {
         let dict = state
@@ -1106,7 +1223,14 @@ async fn agent_extract_glossary(
         texts
     };
 
-    let res = agent::run_glossary_extraction_agent(&state.http, &config, &source_texts).await?;
+    let res = agent::run_glossary_extraction_agent(
+        &state.http,
+        &config,
+        &source_texts,
+        &state.agent_cancel,
+        &state.agent_cancel_notify,
+    )
+    .await?;
     if !res.glossary.is_empty() {
         let mut cfg_w = state.config.write().await;
         for (k, v) in &res.glossary {
@@ -1135,16 +1259,24 @@ async fn agent_audit_cache(
     ))
 }
 
-/// 审校 Agent：仅对质检筛出的异常词条执行定向重译与统一术语修复，并实时推送至游戏端
+/// 审校 Agent：仅对质检筛出的异常词条执行定向重译与统一术语修复，并实时推送至游戏端（支持即时手动停止）
 #[tauri::command]
 async fn agent_fix_audited(
     app: tauri::AppHandle,
     state: State<'_, Arc<AppSharedState>>,
     game_id: String,
     issues: Vec<agent::AuditIssue>,
-) -> Result<usize, String> {
+) -> Result<serde_json::Value, String> {
+    state.agent_cancel.store(false, Ordering::Relaxed);
     let cfg = state.config.read().await.clone();
-    let fixed_pairs = agent::run_qa_fix_agent(&state.http, &cfg, &issues).await?;
+    let (fixed_pairs, cancelled) = agent::run_qa_fix_agent(
+        &state.http,
+        &cfg,
+        &issues,
+        &state.agent_cancel,
+        &state.agent_cancel_notify,
+    )
+    .await?;
     let count = state
         .cache
         .put_batch(&game_id, &cfg.target_lang, "AgentQA", &fixed_pairs)?;
@@ -1176,7 +1308,115 @@ async fn agent_fix_audited(
             }
         }
     }
-    Ok(count)
+    Ok(json!({ "fixed": count, "cancelled": cancelled }))
+}
+
+/// 独立二阶段 AI 润色：使用独立的「润色/审校专用模型」（未配置时跟随主模型）对当前游戏已缓存对话进行文学润色，每批落盘并支持随时停止
+#[tauri::command]
+async fn agent_polish_cache(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+    game_id: String,
+    max_entries: Option<usize>,
+) -> Result<agent::PolishSummary, String> {
+    state.agent_cancel.store(false, Ordering::Relaxed);
+    let cfg = state.config.read().await.clone();
+    let profile = agent::resolve_agent_profile(&cfg)?;
+    let dict = state.cache.export_json(&game_id, &cfg.target_lang)?;
+
+    // 优先润色有意义的对话/叙述句（长度 >= 6 字符，跳过单字 UI 标签），保留稳定顺序
+    let limit = max_entries.unwrap_or(500).clamp(1, 5000);
+    let mut targets: Vec<(String, String)> = dict
+        .into_iter()
+        .filter(|(src, dst)| src.chars().count() >= 6 && !dst.trim().is_empty())
+        .collect();
+    targets.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    targets.truncate(limit);
+
+    let total = targets.len();
+    if total == 0 {
+        return Ok(agent::PolishSummary {
+            polished: 0,
+            total: 0,
+            cancelled: false,
+            model_used: profile.model,
+        });
+    }
+
+    let mut polished_total = 0usize;
+    let mut done_total = 0usize;
+    let mut cancelled = false;
+    let batch_sz = profile.batch_size.clamp(8, 24);
+
+    for chunk in targets.chunks(batch_sz) {
+        if state.agent_cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        match agent::polish_batch_once(
+            &state.http,
+            &cfg,
+            chunk,
+            &state.agent_cancel,
+            &state.agent_cancel_notify,
+        )
+        .await
+        {
+            Ok(pairs) => {
+                done_total += chunk.len();
+                if !pairs.is_empty() {
+                    let saved = state
+                        .cache
+                        .put_batch(&game_id, &cfg.target_lang, "AgentPolish", &pairs)
+                        .unwrap_or(0);
+                    polished_total += saved;
+                    let now_ts = chrono::Local::now().format("%H:%M:%S").to_string();
+                    let fresh: Vec<models::TranslationEntry> = pairs
+                        .iter()
+                        .map(|(s, t)| models::TranslationEntry {
+                            source: s.clone(),
+                            translated: t.clone(),
+                            provider: format!("Polish({})", profile.model),
+                            cached: false,
+                            timestamp: now_ts.clone(),
+                        })
+                        .collect();
+                    let _ = app.emit("translation:batch", &fresh);
+                }
+                let _ = app.emit(
+                    "agent:polishProgress",
+                    json!({ "done": done_total, "total": total, "polished": polished_total }),
+                );
+            }
+            Err(e) if e == "CANCELLED" => {
+                cancelled = true;
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    if polished_total > 0 {
+        if let Some(tx) = state.client_tx.read().await.clone() {
+            if let Ok(full_dict) = state.cache.export_json(&game_id, &cfg.target_lang) {
+                let _ = tx.send(
+                    json!({
+                        "id": "bulk_cache_after_polish",
+                        "method": "text.bulkCache",
+                        "params": { "dict": full_dict }
+                    })
+                    .to_string(),
+                );
+            }
+        }
+    }
+
+    Ok(agent::PolishSummary {
+        polished: polished_total,
+        total,
+        cancelled,
+        model_used: profile.model,
+    })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1319,6 +1559,8 @@ pub fn run() {
                 mem_session: std::sync::Mutex::new(None),
                 context_window: RwLock::new(Vec::new()),
                 pretranslate_cancel: std::sync::atomic::AtomicBool::new(false),
+                agent_cancel: std::sync::atomic::AtomicBool::new(false),
+                agent_cancel_notify: Arc::new(tokio::sync::Notify::new()),
                 runtime_scan_tx: std::sync::Mutex::new(None),
                 logger: logger.clone(),
                 in_flight: tokio::sync::Mutex::new(HashMap::new()),
@@ -1400,7 +1642,10 @@ pub fn run() {
             get_diagnostic_report,
             agent_extract_glossary,
             agent_audit_cache,
-            agent_fix_audited
+            agent_fix_audited,
+            agent_polish_cache,
+            cancel_agent_task,
+            fetch_llm_models
         ])
         .run(tauri::generate_context!())
         .expect("error while running Trans Console (TC-Next)");

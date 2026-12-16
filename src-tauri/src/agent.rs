@@ -1,14 +1,41 @@
-use crate::models::{ProviderKind, TranslatorConfig};
+use crate::models::{LlmProfile, ProviderKind, TranslatorConfig};
 use crate::translator::{
     count_japanese_kana, is_already_target_language, is_llm_refusal, mask_placeholders,
-    translate_batch, unmask_placeholders,
+    parse_tolerant_translation_map, translate_batch, unmask_placeholders,
 };
 use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use tokio::sync::Notify;
+
+/// 解析润色 / 审校 / 术语勘探 Agent 实际使用的配置（若用户指定了独立的 polish_llm_id，优先使用该模型配置）
+pub fn resolve_agent_config(config: &TranslatorConfig) -> TranslatorConfig {
+    let pid = config.polish_llm_id.trim();
+    if !pid.is_empty() && config.llm_profiles.iter().any(|p| p.id == pid) {
+        let mut cloned = config.clone();
+        cloned.active_provider = ProviderKind::OpenaiCompatible;
+        cloned.active_llm_id = pid.to_string();
+        return cloned;
+    }
+    config.clone()
+}
+
+pub fn resolve_agent_profile(config: &TranslatorConfig) -> Result<LlmProfile, String> {
+    let eff = resolve_agent_config(config);
+    if !matches!(eff.active_provider, ProviderKind::OpenaiCompatible) {
+        return Err("该 Agent 功能需要大模型支持：请切换到「OpenAI 兼容大模型」，或在设置中单独指定「润色/审校专用模型」".to_string());
+    }
+    eff.llm_profiles
+        .iter()
+        .find(|p| p.id == eff.active_llm_id)
+        .or_else(|| eff.llm_profiles.first())
+        .cloned()
+        .ok_or_else(|| "未找到可用的大模型配置".to_string())
+}
 
 static KATAKANA_TERM_RE: OnceLock<Regex> = OnceLock::new();
 
@@ -47,24 +74,21 @@ pub struct AuditSummary {
     pub issues: Vec<AuditIssue>,
 }
 
-/// 勘探 Agent（Phase 1）：毫秒级抽取高频片假名专有名词 + 数据库短词条，仅用 1 次 LLM 调用构建本游戏统一术语表与世界观备注
+/// 勘探 Agent（Phase 1）：毫秒级抽取高频片假名专有名词 + 数据库短词条，仅用 1 次 LLM 调用构建本游戏统一术语表与世界观备注（支持即时手动停止）
 pub async fn run_glossary_extraction_agent(
     http: &Client,
     config: &TranslatorConfig,
     texts: &[String],
+    cancel: &AtomicBool,
+    cancel_notify: &Notify,
 ) -> Result<GlossaryExtractResult, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("CANCELLED".to_string());
+    }
     if texts.is_empty() {
         return Err("请先执行「扫描全量文本」或加载缓存词条后再提取术语表".to_string());
     }
-    if !matches!(config.active_provider, ProviderKind::OpenaiCompatible) {
-        return Err("AI 术语勘探 Agent 需要切换到「OpenAI 兼容大模型」通道".to_string());
-    }
-    let profile = config
-        .llm_profiles
-        .iter()
-        .find(|p| p.id == config.active_llm_id)
-        .or_else(|| config.llm_profiles.first())
-        .ok_or_else(|| "未找到可用的大模型配置".to_string())?;
+    let profile = resolve_agent_profile(config)?;
 
     // 1. 统计全量文本中高频片假名专有名词（人名/地名/组织/魔物/技能名）
     let mut freq: HashMap<String, usize> = HashMap::new();
@@ -154,14 +178,19 @@ Exclude generic common words or meaningless fragments; keep 20-80 high-value ent
 
     let mut payload = Value::Null;
     for attempt in 0..2 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("CANCELLED".to_string());
+        }
         let mut req = http.post(&endpoint).json(&body);
         if !profile.api_key.trim().is_empty() {
             req = req.bearer_auth(profile.api_key.trim());
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("勘探 Agent 请求失败: {e}"))?;
+        let resp = tokio::select! {
+            _ = cancel_notify.notified() => {
+                return Err("CANCELLED".to_string());
+            }
+            r = req.send() => r.map_err(|e| format!("勘探 Agent 请求失败: {e}"))?
+        };
         let status = resp.status();
         if status.as_u16() == 400 && attempt == 0 && body.get("response_format").is_some() {
             if let Some(obj) = body.as_object_mut() {
@@ -173,10 +202,12 @@ Exclude generic common words or meaningless fragments; keep 20-80 high-value ent
             let txt = resp.text().await.unwrap_or_default();
             return Err(format!("勘探 Agent 接口错误 {status}: {txt}"));
         }
-        payload = resp
-            .json()
-            .await
-            .map_err(|e| format!("勘探 Agent 响应解析失败: {e}"))?;
+        payload = tokio::select! {
+            _ = cancel_notify.notified() => {
+                return Err("CANCELLED".to_string());
+            }
+            j = resp.json() => j.map_err(|e| format!("勘探 Agent 响应解析失败: {e}"))?
+        };
         break;
     }
 
@@ -327,23 +358,36 @@ pub fn audit_cached_translations(
     }
 }
 
-/// 审校 Agent（Phase 2）：仅对规则质检筛出的异常词条执行定向重译与修复，并将合格结果写回缓存
+/// 审校 Agent（Phase 2）：仅对规则质检筛出的异常词条执行定向重译与修复，支持独立润色模型与即时手动停止
 pub async fn run_qa_fix_agent(
     http: &Client,
     config: &TranslatorConfig,
     issues: &[AuditIssue],
-) -> Result<Vec<(String, String)>, String> {
+    cancel: &AtomicBool,
+    cancel_notify: &Notify,
+) -> Result<(Vec<(String, String)>, bool), String> {
     if issues.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
 
+    let eff_cfg = resolve_agent_config(config);
     let sources: Vec<String> = issues.iter().map(|i| i.source.clone()).collect();
     let mut fixed_pairs = Vec::new();
+    let mut cancelled = false;
 
-    // 使用当前最优翻译管线（含术语表强约束 + 占位符保护 + 拒答兜底）按 16 条分批定向复核
     for chunk in sources.chunks(16) {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
         let chunk_vec = chunk.to_vec();
-        let out = translate_batch(http, config, &chunk_vec).await?;
+        let out = tokio::select! {
+            _ = cancel_notify.notified() => {
+                cancelled = true;
+                break;
+            }
+            res = translate_batch(http, &eff_cfg, &chunk_vec) => res?
+        };
         for (i, trans) in out.into_iter().enumerate() {
             let src = &chunk_vec[i];
             if !trans.trim().is_empty() && !is_llm_refusal(src, &trans) {
@@ -358,7 +402,141 @@ pub async fn run_qa_fix_agent(
         }
     }
 
-    Ok(fixed_pairs)
+    Ok((fixed_pairs, cancelled))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolishSummary {
+    pub polished: usize,
+    pub total: usize,
+    pub cancelled: bool,
+    pub model_used: String,
+}
+
+/// 独立二阶段润色 Agent：使用用户配置的「润色/审校专用模型」（未指定则跟随主模型），结合原文 + 初译 + 润色风格与术语表精修译文
+pub async fn polish_batch_once(
+    http: &Client,
+    config: &TranslatorConfig,
+    pairs: &[(String, String)],
+    cancel: &AtomicBool,
+    cancel_notify: &Notify,
+) -> Result<Vec<(String, String)>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("CANCELLED".to_string());
+    }
+    let profile = resolve_agent_profile(config)?;
+    let style_hint = match config.polish_style.as_str() {
+        "faithful" => "Faithful & concise: preserve exact original meaning, clear and idiomatic.",
+        "fantasy" => "Epic fantasy RPG prose: atmospheric, literary, and cohesive.",
+        "wuxia" => "Classical wuxia / xianxia style: refined, crisp, and evocative.",
+        _ => "Light-novel / ACG localization: natural, lively, colloquial, matching character tone.",
+    };
+
+    let mut masked_tokens = Vec::with_capacity(pairs.len());
+    let mut input_map = serde_json::Map::new();
+    for (idx, (src, draft)) in pairs.iter().enumerate() {
+        let p_src = mask_placeholders(src);
+        let p_dst = mask_placeholders(draft);
+        masked_tokens.push((src.clone(), p_src.tokens));
+        input_map.insert(
+            idx.to_string(),
+            json!({ "src": p_src.masked, "draft": p_dst.masked }),
+        );
+    }
+
+    let mut glossary_lines = Vec::new();
+    for (k, v) in &config.glossary {
+        if !k.trim().is_empty()
+            && !v.trim().is_empty()
+            && pairs.iter().any(|(s, _)| s.contains(k.as_str()))
+        {
+            glossary_lines.push(format!("{k} => {v}"));
+        }
+    }
+    let glossary_block = if glossary_lines.is_empty() {
+        String::new()
+    } else {
+        format!("\nGlossary (must follow strictly):\n{}", glossary_lines.join("\n"))
+    };
+
+    let sys_prompt = format!(
+        "You are a senior video game localization editor performing a second-pass literary polish.\n\
+Target language: {}.\n\
+Style: {style_hint}\n\
+Rules:\n\
+1. Input is a JSON object mapping numeric string keys to {{\"src\": \"...\", \"draft\": \"...\"}}.\n\
+2. Return ONLY one valid JSON object mapping the exact same keys (\"0\", \"1\", ...) to the polished target-language string.\n\
+3. Preserve every placeholder token such as [[0]], [[1]] and line breaks verbatim.\n\
+4. Improve naturalness, character voice, and fluency while staying 100% faithful to src without omitting or censoring content.{glossary_block}",
+        config.target_lang
+    );
+
+    let endpoint = format!("{}/chat/completions", profile.base_url.trim_end_matches('/'));
+    let mut body = json!({
+        "model": profile.model,
+        "temperature": profile.temperature.clamp(0.1, 0.7),
+        "messages": [
+            { "role": "system", "content": sys_prompt },
+            { "role": "user", "content": Value::Object(input_map).to_string() }
+        ],
+        "response_format": { "type": "json_object" }
+    });
+
+    let mut payload = Value::Null;
+    for attempt in 0..2 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("CANCELLED".to_string());
+        }
+        let mut req = http.post(&endpoint).json(&body);
+        if !profile.api_key.trim().is_empty() {
+            req = req.bearer_auth(profile.api_key.trim());
+        }
+        let resp = tokio::select! {
+            _ = cancel_notify.notified() => return Err("CANCELLED".to_string()),
+            r = req.send() => r.map_err(|e| format!("润色 Agent 请求失败: {e}"))?
+        };
+        let status = resp.status();
+        if status.as_u16() == 400 && attempt == 0 && body.get("response_format").is_some() {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("response_format");
+            }
+            continue;
+        }
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("润色 Agent 接口错误 {status}: {txt}"));
+        }
+        payload = tokio::select! {
+            _ = cancel_notify.notified() => return Err("CANCELLED".to_string()),
+            j = resp.json() => j.map_err(|e| format!("润色 Agent 响应解析失败: {e}"))?
+        };
+        break;
+    }
+
+    let content = payload["choices"][0]["message"]["content"]
+        .as_str()
+        .ok_or_else(|| "润色 Agent 响应缺少 content".to_string())?;
+    let parsed_map = parse_tolerant_translation_map(content, pairs.len())
+        .map_err(|e| format!("润色 Agent 返回无法解析为 JSON 映射: {e}"))?;
+
+    let mut out = Vec::new();
+    for (idx, (src, tokens)) in masked_tokens.into_iter().enumerate() {
+        if let Some(polished) = parsed_map.get(&idx.to_string()).and_then(|v| v.as_str()) {
+            let restored = if !tokens.is_empty() {
+                unmask_placeholders(polished, &tokens)
+            } else {
+                polished.to_string()
+            };
+            if !restored.trim().is_empty() && !is_llm_refusal(&src, &restored) {
+                let all_toks_ok = tokens.iter().all(|t| restored.contains(t.as_str()));
+                if all_toks_ok {
+                    out.push((src, restored));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

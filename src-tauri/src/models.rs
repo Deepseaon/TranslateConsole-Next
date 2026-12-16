@@ -81,6 +81,9 @@ pub enum ProviderKind {
 pub struct TranslatorConfig {
     pub active_provider: ProviderKind,
     pub active_llm_id: String,
+    /// 独立润色 / 审校 / 术语勘探专用模型配置 ID（空字符串表示跟随主翻译模型 active_llm_id）
+    #[serde(default)]
+    pub polish_llm_id: String,
     pub llm_profiles: Vec<LlmProfile>,
     pub source_lang: String,
     pub target_lang: String,
@@ -105,6 +108,7 @@ impl Default for TranslatorConfig {
         Self {
             active_provider: ProviderKind::OpenaiCompatible,
             active_llm_id: "default-openai".to_string(),
+            polish_llm_id: String::new(),
             llm_profiles: vec![LlmProfile {
                 id: "default-openai".to_string(),
                 name: "OpenAI / DeepSeek / Ollama 兼容".to_string(),

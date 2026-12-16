@@ -20,8 +20,10 @@ import {
   agentAuditCache,
   agentExtractGlossary,
   agentFixAudited,
+  agentPolishCache,
   AuditSummary,
   backupSaves,
+  cancelAgentTask,
   cancelPretranslate,
   clearDebugLogs,
   clearGameCache,
@@ -50,6 +52,7 @@ import {
   openFolder,
   pickFontFile,
   pickGameExecutable,
+  PolishProgress,
   PretranslateProgress,
   pretranslateStaticTexts,
   restoreGameBridge,
@@ -142,6 +145,8 @@ export default function App() {
   const [extractingGlossary, setExtractingGlossary] = useState(false);
   const [auditSummary, setAuditSummary] = useState<AuditSummary | null>(null);
   const [fixingAudit, setFixingAudit] = useState(false);
+  const [polishing, setPolishing] = useState(false);
+  const [polishProgress, setPolishProgress] = useState<PolishProgress | null>(null);
   const [displayOpts, setDisplayOpts] = useState<DisplayOptions>(() => {
     try {
       const raw = localStorage.getItem(DISPLAY_OPTS_KEY);
@@ -291,6 +296,7 @@ export default function App() {
         setLiveMode(m);
       },
       onPretranslateProgress: (p) => setPretranslateProgress(p),
+      onPolishProgress: (p) => setPolishProgress(p),
       onDebugLog: (entry) => {
         setDebugLogs((prev) => [...prev.slice(-599), entry]);
       },
@@ -411,11 +417,13 @@ export default function App() {
     }
   };
 
-  const handleSaveConfig = async (next: TranslatorConfig) => {
+  const handleSaveConfig = async (next: TranslatorConfig, silent = false) => {
     setConfig(next);
     try {
       await updateConfig(next);
-      pushToast("success", "翻译引擎与模型配置已保存");
+      if (!silent) {
+        pushToast("success", "翻译引擎与模型配置已保存");
+      }
     } catch (e) {
       pushToast("error", String(e));
     }
@@ -638,7 +646,11 @@ export default function App() {
         );
       }
     } catch (e) {
-      pushToast("error", String(e));
+      if (String(e).includes("CANCELLED")) {
+        pushToast("warn", "已手动停止全量文本扫描");
+      } else {
+        pushToast("error", String(e));
+      }
     } finally {
       setScanning(false);
     }
@@ -691,6 +703,15 @@ export default function App() {
     }
   };
 
+  const handleCancelAgentTask = async () => {
+    try {
+      await cancelAgentTask();
+      pushToast("info", "已发送停止信号，正在安全中止当前任务...");
+    } catch (e) {
+      pushToast("error", String(e));
+    }
+  };
+
   const handleAgentExtractGlossary = async () => {
     const gid = game?.gameId || "default";
     setExtractingGlossary(true);
@@ -709,7 +730,11 @@ export default function App() {
         pushToast("info", res.notes || "未发现新的待统一专有名词");
       }
     } catch (e) {
-      pushToast("error", String(e));
+      if (String(e).includes("CANCELLED")) {
+        pushToast("warn", "已手动停止 AI 术语勘探");
+      } else {
+        pushToast("error", String(e));
+      }
     } finally {
       setExtractingGlossary(false);
     }
@@ -737,15 +762,56 @@ export default function App() {
     try {
       await updateConfig(config);
       const batchIssues = auditSummary.issues.slice(0, 80);
-      const fixed = await agentFixAudited(gid, batchIssues);
+      const { fixed, cancelled } = await agentFixAudited(gid, batchIssues);
       await loadCachedEntriesForGame(gid, config.targetLang);
       const nextSummary = await agentAuditCache(gid);
       setAuditSummary(nextSummary);
-      pushToast("success", `审校 Agent 已定向修复 ${fixed} 条词条并同步至缓存`);
+      if (cancelled) {
+        pushToast("warn", `已手动停止审校修复（本次已保存 ${fixed} 条修复结果）`);
+      } else {
+        pushToast("success", `审校 Agent 已定向修复 ${fixed} 条词条并同步至缓存`);
+      }
     } catch (e) {
-      pushToast("error", String(e));
+      if (String(e).includes("CANCELLED")) {
+        pushToast("warn", "已手动停止审校修复");
+      } else {
+        pushToast("error", String(e));
+      }
     } finally {
       setFixingAudit(false);
+    }
+  };
+
+  const handleAgentPolishCache = async () => {
+    const gid = game?.gameId || "default";
+    setPolishing(true);
+    setPolishProgress(null);
+    try {
+      await updateConfig(config);
+      const res = await agentPolishCache(gid, 500);
+      await loadCachedEntriesForGame(gid, config.targetLang);
+      if (res.cancelled) {
+        pushToast(
+          "warn",
+          `已手动停止 AI 润色：已精修保存 ${res.polished} 条（模型: ${res.modelUsed}）`
+        );
+      } else if (res.total === 0) {
+        pushToast("info", "当前游戏尚无已缓存译文可供润色");
+      } else {
+        pushToast(
+          "success",
+          `二阶段 AI 润色完成：共扫描 ${res.total} 条，优化 ${res.polished} 条（模型: ${res.modelUsed}）`
+        );
+      }
+    } catch (e) {
+      if (String(e).includes("CANCELLED")) {
+        pushToast("warn", "已手动停止 AI 润色");
+      } else {
+        pushToast("error", String(e));
+      }
+    } finally {
+      setPolishing(false);
+      setPolishProgress(null);
     }
   };
 
@@ -1176,6 +1242,10 @@ export default function App() {
               onOpenAppDataDir={handleOpenAppDataDir}
               extractingGlossary={extractingGlossary}
               onAgentExtractGlossary={handleAgentExtractGlossary}
+              polishing={polishing}
+              polishProgress={polishProgress}
+              onAgentPolishCache={handleAgentPolishCache}
+              onCancelAgentTask={handleCancelAgentTask}
               auditSummary={auditSummary}
               fixingAudit={fixingAudit}
               onAgentAuditCache={handleAgentAuditCache}

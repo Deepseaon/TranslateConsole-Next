@@ -30,6 +30,8 @@ pub struct AppSharedState {
     pub mem_session: std::sync::Mutex<Option<crate::mem_scanner::MemScanSession>>,
     pub context_window: RwLock<Vec<(String, String)>>,
     pub pretranslate_cancel: AtomicBool,
+    pub agent_cancel: AtomicBool,
+    pub agent_cancel_notify: Arc<Notify>,
     pub runtime_scan_tx: std::sync::Mutex<Option<oneshot::Sender<Vec<String>>>>,
     pub logger: Arc<crate::debug_log::DebugLogger>,
     /// 实时翻译在途去重表：防止同一句短时间内重复并发打向模型接口
