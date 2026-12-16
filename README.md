@@ -1,4 +1,4 @@
-# Trans Console (TC-Next) — 4500 RC1
+# Trans Console (TC-Next)
 
 **Trans Console (TC-Next)** 是一款面向 Windows 平台的轻量级、多引擎游戏实时翻译与运行态修改控制台，基于 **Tauri v2 + Rust + React + Tailwind CSS** 构建，提供**零侵入挂载、高并发实时/预翻译、游戏内主线程修改器与一键无损还原**的一体化体验。
 
