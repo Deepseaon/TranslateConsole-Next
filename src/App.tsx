@@ -555,15 +555,28 @@ export default function App() {
       setTrackedPid(pid);
 
       if (nativeEngines.includes(game.engine)) {
+        // WOLF RPG 需要在加载 Data/*.wolf 与 System DB 前尽早注入以修复中文路径 + Shift-JIS 混合编码报错
+        const injectDelay = game.engine === "wolf_rpg" ? 150 : 700;
         pushToast("info", `已启动游戏 (PID: ${pid})，正在注入原生 Hook 并核验模块...`);
         setTimeout(async () => {
           try {
             const detail = await injectDll(pid, mountedPath);
             pushToast("success", `注入核验通过 (PID: ${pid})：${detail}`);
           } catch (injErr) {
-            pushToast("error", `自动注入失败：${injErr}`);
+            if (game.engine === "wolf_rpg") {
+              setTimeout(async () => {
+                try {
+                  const detail = await injectDll(pid, mountedPath);
+                  pushToast("success", `注入核验通过 (PID: ${pid})：${detail}`);
+                } catch (retryErr) {
+                  pushToast("error", `自动注入失败：${retryErr}`);
+                }
+              }, 450);
+            } else {
+              pushToast("error", `自动注入失败：${injErr}`);
+            }
           }
-        }, 700);
+        }, injectDelay);
       } else {
         pushToast("success", `已启动游戏 (PID: ${pid}) 并自动锁定目标进程`);
       }

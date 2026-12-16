@@ -808,7 +808,12 @@ pub fn restore_unity_bridge(game_dir: &str) -> Result<(), String> {
             fs::remove_file(&p).map_err(|e| format!("移除 {name} 失败: {e}"))?;
         }
     }
-    for dir_name in ["XUnity.AutoTranslator", "UnityExplorer"] {
+    for dir_name in [
+        "XUnity.AutoTranslator",
+        "XUnity.ResourceRedirector",
+        "UnityExplorer",
+        "sinai-dev-UnityExplorer",
+    ] {
         let d = plugins_dir.join(dir_name);
         if d.exists() {
             let _ = fs::remove_dir_all(&d);

@@ -19,9 +19,9 @@ static NO_REASONING_EFFORT_MODELS: OnceLock<RwLock<HashSet<String>>> = OnceLock:
 fn placeholder_regex() -> &'static Regex {
     PLACEHOLDER_RE.get_or_init(|| {
         // 保护 RPG Maker (\V[1], \N[1], \C[2], \I[3], \h[5], \F[3], \rb[a,b], \G, \!, \., \|, \{, \}, \\),
-        // Ren'Py ({...}), Unity/C# ({0}, %s, %1$s, <color=...>)。
-        // 注意：刻意不把普通换行符 \n 编码为 [[k]]，让大模型直接自然保留换行，大幅减少占位符丢失和重译开销！
-        Regex::new(r"(\\[A-Za-z]+\[[^\]]+\]|\\[\\.!|><^${}Gg]|<[^>]+>|\{[^}]+\}|%(\d+\$)?[-+0 #]*\d*(?:\.\d+)?[sdifuxX])")
+        // Ren'Py ({...}), Unity/HTML 富文本标签 (<color=...>, </color>, <b>, <size=20>, <br>) 与 printf (%s, %1$s)。
+        // 注意：仅匹配合法 ASCII 标签名开头的 <tag...>，绝不误吞 "< 主人公を選んで下さい >" 这类尖括号包裹的日文 UI 文案！
+        Regex::new(r"(\\[A-Za-z]+\[[^\]]+\]|\\[\\.!|><^${}Gg]|</?[A-Za-z][A-Za-z0-9_-]*(?:[=\s][^<>]*)?>|\{[^}]+\}|%(\d+\$)?[-+0 #]*\d*(?:\.\d+)?[sdifuxX])")
             .expect("valid placeholder regex")
     })
 }
@@ -96,6 +96,140 @@ pub fn count_japanese_kana(s: &str) -> usize {
                 || ('\u{FF66}'..='\u{FF9F}').contains(&c)
         })
         .count()
+}
+
+/// 统一过滤文件路径、程序日志、堆栈异常、调试对象名、资源文件名与纯 URL，
+/// 防止任何引擎将这些技术噪声送入大模型翻译管线或写入本地词库缓存。
+pub fn is_non_translatable_tech_string(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let unquoted = t.trim_matches('"').trim_matches('\'').trim();
+    if unquoted.is_empty() {
+        return true;
+    }
+    let low = unquoted.to_ascii_lowercase();
+
+    // 1. 明确的引擎/调试工具/插件内部噪声
+    if unquoted.contains("BepInEx\\")
+        || unquoted.contains("BepInEx/")
+        || unquoted.contains("UnityExplorer")
+        || unquoted.contains("UniverseLib")
+        || unquoted.contains("HarmonyX")
+        || unquoted.contains("XUnity.AutoTranslator")
+        || unquoted.contains("TCNativeHook")
+        || unquoted.starts_with("AudioObject:")
+        || unquoted.starts_with("UnityEngine.")
+        || unquoted.starts_with("TMPro.")
+        || unquoted.starts_with("System.")
+    {
+        return true;
+    }
+
+    // 2. Windows 盘符绝对路径 (C:\..., D:/...) 或 UNC 路径 (\\...) 或 Unix 常见系统路径
+    let ub = unquoted.as_bytes();
+    if ub.len() >= 3
+        && ub[0].is_ascii_alphabetic()
+        && ub[1] == b':'
+        && (ub[2] == b'\\' || ub[2] == b'/')
+    {
+        return true;
+    }
+    if unquoted.starts_with("\\\\")
+        || low.starts_with("data\\")
+        || low.starts_with("data/")
+        || low.starts_with("save\\")
+        || low.starts_with("save/")
+        || low.starts_with("save_tcnext\\")
+        || low.starts_with("save_tcnext/")
+        || unquoted.starts_with("./")
+        || unquoted.starts_with(".\\")
+        || unquoted.starts_with("../")
+        || unquoted.starts_with("..\\")
+        || unquoted.starts_with("/Users/")
+        || unquoted.starts_with("/usr/")
+        || unquoted.starts_with("/var/")
+    {
+        return true;
+    }
+
+    // 3. 纯 URL（无空白）
+    if !unquoted.chars().any(|c| c.is_whitespace())
+        && (low.starts_with("http://")
+            || low.starts_with("https://")
+            || low.starts_with("ws://")
+            || low.starts_with("wss://")
+            || low.starts_with("file://"))
+    {
+        return true;
+    }
+
+    // 4. 日志行特征：[Info ...], [Warning...], [Error...], [Debug...], [Message...], [Fatal...], [Trace...], [HH:MM:SS...]
+    if unquoted.starts_with('[') {
+        let log_prefixes = [
+            "[info", "[warn", "[warning", "[error", "[debug", "[message", "[fatal", "[trace",
+        ];
+        if log_prefixes.iter().any(|p| low.starts_with(p)) {
+            return true;
+        }
+        // [12:34:56...] 时间戳日志
+        if ub.len() >= 9
+            && ub[1].is_ascii_digit()
+            && ub[2].is_ascii_digit()
+            && ub[3] == b':'
+            && ub[4].is_ascii_digit()
+            && ub[5].is_ascii_digit()
+            && ub[6] == b':'
+        {
+            return true;
+        }
+    }
+    // YYYY-MM-DD HH:MM:SS 日志行
+    if ub.len() >= 19
+        && ub[0..4].iter().all(|b| b.is_ascii_digit())
+        && (ub[4] == b'-' || ub[4] == b'/')
+        && ub[10] == b' '
+        && ub[13] == b':'
+    {
+        return true;
+    }
+
+    // 5. 异常堆栈特征
+    if low.starts_with("at system.")
+        || low.starts_with("at unityengine.")
+        || low.starts_with("traceback (most recent call last)")
+        || (unquoted.contains("Exception:") && !unquoted.contains('。') && !unquoted.contains('「'))
+        || low.contains("stacktrace:")
+        || low.contains("nullreferenceexception")
+        || low.contains("filenotfoundexception")
+        || low.contains("error_already_exists")
+    {
+        return true;
+    }
+
+    // 6. 单行资源文件名（如 bgm_01.ogg, WindowBase.png, Map000.mps），排除含句号/对话引号的正常句子
+    let has_dialogue_punct = unquoted.contains('。')
+        || unquoted.contains('！')
+        || unquoted.contains('？')
+        || unquoted.contains('「')
+        || unquoted.contains('」')
+        || unquoted.contains('\n');
+    if !has_dialogue_punct {
+        const FILE_EXTS: &[&str] = &[
+            ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif", ".tga",
+            ".ogg", ".wav", ".mp3", ".mid", ".midi", ".m4a", ".mp4", ".avi", ".wmv", ".webm",
+            ".wolf", ".dat", ".mps", ".rgssad", ".rgss2a", ".rgss3a", ".rvdata2", ".rxdata", ".rvdata",
+            ".dll", ".exe", ".ini", ".cfg", ".json", ".xml", ".yaml", ".yml", ".toml",
+            ".log", ".txt", ".sav", ".sqlite", ".db", ".ttf", ".otf", ".ttc",
+            ".unity3d", ".assets", ".bundle", ".prefab", ".mat", ".shader", ".cs", ".js", ".rpy", ".rpyc",
+        ];
+        if FILE_EXTS.iter().any(|ext| low.ends_with(ext)) {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// 判断原文是否已经是目标语言（例如日译中场景下文本本身已是简体中文且不含任何日文假名），
@@ -275,8 +409,9 @@ pub async fn translate_batch_with_context(
             }
         };
 
-        // 2. 纯控制符/纯数字标点，或已是目标语言（如已翻中文），直接透传绝不占用翻译管线
+        // 2. 纯控制符/纯数字标点、技术噪声（路径/日志/堆栈/资源名），或已是目标语言，直接透传绝不占用翻译管线
         if only_placeholder_regex().is_match(prot.masked.trim())
+            || is_non_translatable_tech_string(raw)
             || is_already_target_language(raw, &config.source_lang, &config.target_lang)
         {
             final_outputs[idx] = raw.clone();
@@ -1341,5 +1476,38 @@ mod tests {
         assert!(is_llm_refusal("攻撃", "I'm sorry, I cannot fulfill this request."));
         assert!(!is_llm_refusal("ごめんなさい", "对不起"));
         assert!(is_content_filter_error("HTTP 400: data_inspection_failed"));
+    }
+
+    #[test]
+    fn test_unity_rich_text_vs_japanese_angle_brackets() {
+        let jp_ui = "< 主人公を選んで下さい >";
+        let prot_ui = mask_placeholders(jp_ui);
+        assert!(prot_ui.tokens.is_empty(), "Japanese text inside < ... > must NOT be masked");
+        assert_eq!(prot_ui.masked, jp_ui);
+
+        let rich = "<color=#FF0000>勇者</color>の<b>攻撃</b>";
+        let prot_rich = mask_placeholders(rich);
+        assert_eq!(prot_rich.tokens.len(), 4);
+        assert_eq!(prot_rich.masked, "[[0]]勇者[[1]]の[[2]]攻撃[[3]]");
+    }
+
+    #[test]
+    fn test_non_translatable_tech_string_filter() {
+        // 应过滤：路径、日志、堆栈、资源名、URL、UnityExplorer 调试文本
+        assert!(is_non_translatable_tech_string(r#""D:\Games\SampleGame\BepInEx\plugins\sinai-dev-UnityExplorer\Output""#));
+        assert!(is_non_translatable_tech_string("D:\\游戏\\SampleGame/Data/BGM/94_希望の光.ogg"));
+        assert!(is_non_translatable_tech_string("[Warning:UnityExplorer] Exception migrating folder"));
+        assert!(is_non_translatable_tech_string("[23:10:00.155] [tid=208724] WS connect failed"));
+        assert!(is_non_translatable_tech_string("AudioObject:タイトル-Toward_Isolation"));
+        assert!(is_non_translatable_tech_string("Data/SystemFile/WindowBase.png"));
+        assert!(is_non_translatable_tech_string("https://example.com/api/v1"));
+        assert!(is_non_translatable_tech_string("System.NullReferenceException: Object reference not set"));
+
+        // 绝不误杀：正常游戏文案、尖括号标题、带斜杠设置项、带方括号系统提示
+        assert!(!is_non_translatable_tech_string("< 主人公を選んで下さい >"));
+        assert!(!is_non_translatable_tech_string("歩行時の背景演出のオン/オフを設定します"));
+        assert!(!is_non_translatable_tech_string("[重要] 鍵を手に入れた！"));
+        assert!(!is_non_translatable_tech_string("【幸運】コンテナ出現率が上昇する"));
+        assert!(!is_non_translatable_tech_string("オプション"));
     }
 }

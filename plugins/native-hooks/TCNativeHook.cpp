@@ -50,6 +50,8 @@ namespace {
     HANDLE g_worker_thread = nullptr;
     HANDLE g_ws_thread = nullptr;
     std::wstring g_exe_dir_w;
+    std::string g_exe_dir_acp;
+    UINT g_host_acp = 936;
     std::wstring g_log_path_w;
     std::string g_engine_tag = "native_gdi";
     std::atomic<bool> g_is_wolf{false};
@@ -1603,6 +1605,7 @@ end
     bool is_ptr_readable(const void* ptr, size_t len);
     bool looks_like_filepath_ansi(const char* s, size_t len);
     bool has_non_ascii_bytes(const char* s, size_t len);
+    bool wolf_decode_mixed_path_to_wide(const char* s, size_t len, std::wstring& outW);
 
 #ifndef _WIN64
     // ==================== Wolf RPG (x86) 轻量级 Inline Trampoline Hook ====================
@@ -1684,6 +1687,10 @@ end
             "\xE3\x83\xAC\xE3\x83\xB3\xE3\x83\x80\xE3\x83\xAA\xE3\x83\xB3\xE3\x82\xB0", // レンダリング
             "\xE6\xB8\x9B\xE7\xAE\x97\xE5\x90\x88\xE6\x88\x90", // 減算合成
             "\xE3\x83\x95\xE3\x82\xA9\xE3\x83\xBC\xE3\x83\x9E\xE3\x83\x83\xE3\x83\x88\xE3\x81\xAF", // フォーマットは
+            "\xE3\x82\xB4\xE3\x82\xB7\xE3\x83\x83\xE3\x82\xAF", // ゴシック (字体名)
+            "\xE6\x98\x8E\xE6\x9C\x9D", // 明朝 (字体名)
+            "\xE3\x83\xA1\xE3\x82\xA4\xE3\x83\xAA\xE3\x82\xAA", // メイリオ (字体名)
+            "\xE3\x81\x97\xE3\x81\xAD\xE3\x81\x8D\xE3\x82\x83\xE3\x81\xB7\xE3\x81\x97\xE3\x82\x87\xE3\x82\x93", // しねきゃぷしょん (字体名)
         };
         for (const char* pat : kNoise) {
             if (s.find(pat) != std::string::npos) return true;
@@ -1699,7 +1706,8 @@ end
         if (looks_like_filepath_ansi(input, srcLen)) return false;
 
         int wlen = g_origMultiByteToWideChar(932, 0, input, (int)srcLen, nullptr, 0);
-        if (wlen <= 0 || wlen >= 4096) return false;
+        // 单个字符（如逐字绘制的 "体"/"験"/"版"）不送入大模型翻译队列，但外层仍会按 CP932 正确解码防乱码
+        if (wlen < 2 || wlen >= 4096) return false;
         std::wstring wsrc((size_t)wlen, L'\0');
         g_origMultiByteToWideChar(932, 0, input, (int)srcLen, &wsrc[0], wlen);
         std::string utf8 = wide_to_utf8(wsrc.c_str(), wlen);
@@ -1718,14 +1726,29 @@ end
             (inputFmt == 932 || inputFmt == 936 || inputFmt == 0 || inputFmt == 1) &&
             (outputFmt == 1200 || outputFmt == 65001 || outputFmt == 12000 || outputFmt == 12001)) {
             tl_in_dxconv = true;
-            std::string tr;
-            bool hit = wolf_try_translate_sjis(input, -1, tr);
-            // 未命中译文但宿主在中文 Windows (inFmt=936) 时，自动按 932 (Shift-JIS) 修正原日文防乱码
-            int effInFmt = hit ? 65001 : (inputFmt == 936 ? 932 : inputFmt);
-            int rc = hit ? g_origDxConvString5(tr.c_str(), 65001, output, outputBytes, outputFmt)
-                         : g_origDxConvString5(input, effInFmt, output, outputBytes, outputFmt);
+            size_t srcLen = strnlen(input, 4096);
+            if (srcLen > 0 && srcLen < 4096 && has_non_ascii_bytes(input, srcLen)) {
+                if (looks_like_filepath_ansi(input, srcLen)) {
+                    std::wstring fixedW;
+                    int rc;
+                    if (wolf_decode_mixed_path_to_wide(input, srcLen, fixedW)) {
+                        std::string fixedUtf8 = wide_to_utf8(fixedW.c_str(), (int)fixedW.size());
+                        rc = g_origDxConvString5(fixedUtf8.c_str(), 65001, output, outputBytes, outputFmt);
+                    } else {
+                        rc = g_origDxConvString5(input, inputFmt, output, outputBytes, outputFmt);
+                    }
+                    tl_in_dxconv = false;
+                    return rc;
+                }
+                std::string tr;
+                bool hit = wolf_try_translate_sjis(input, (int)srcLen, tr);
+                int effInFmt = hit ? 65001 : (inputFmt == 936 ? 932 : inputFmt);
+                int rc = hit ? g_origDxConvString5(tr.c_str(), 65001, output, outputBytes, outputFmt)
+                             : g_origDxConvString5(input, effInFmt, output, outputBytes, outputFmt);
+                tl_in_dxconv = false;
+                return rc;
+            }
             tl_in_dxconv = false;
-            return rc;
         }
         return g_origDxConvString5(input, inputFmt, output, outputBytes, outputFmt);
     }
@@ -1736,13 +1759,29 @@ end
             (inputFmt == 932 || inputFmt == 936 || inputFmt == 0 || inputFmt == 1) &&
             (outputFmt == 1200 || outputFmt == 65001 || outputFmt == 12000 || outputFmt == 12001)) {
             tl_in_dxconv = true;
-            std::string tr;
-            bool hit = wolf_try_translate_sjis(input, inputBytes, tr);
-            int effInFmt = hit ? 65001 : (inputFmt == 936 ? 932 : inputFmt);
-            int rc = hit ? g_origDxConvString6(tr.c_str(), (int)tr.size(), 65001, output, outputBytes, outputFmt)
-                         : g_origDxConvString6(input, inputBytes, effInFmt, output, outputBytes, outputFmt);
+            size_t srcLen = (inputBytes < 0) ? strnlen(input, 4096) : (size_t)inputBytes;
+            if (srcLen > 0 && srcLen < 4096 && has_non_ascii_bytes(input, srcLen)) {
+                if (looks_like_filepath_ansi(input, srcLen)) {
+                    std::wstring fixedW;
+                    int rc;
+                    if (wolf_decode_mixed_path_to_wide(input, srcLen, fixedW)) {
+                        std::string fixedUtf8 = wide_to_utf8(fixedW.c_str(), (int)fixedW.size());
+                        rc = g_origDxConvString6(fixedUtf8.c_str(), (int)fixedUtf8.size(), 65001, output, outputBytes, outputFmt);
+                    } else {
+                        rc = g_origDxConvString6(input, inputBytes, inputFmt, output, outputBytes, outputFmt);
+                    }
+                    tl_in_dxconv = false;
+                    return rc;
+                }
+                std::string tr;
+                bool hit = wolf_try_translate_sjis(input, (int)srcLen, tr);
+                int effInFmt = hit ? 65001 : (inputFmt == 936 ? 932 : inputFmt);
+                int rc = hit ? g_origDxConvString6(tr.c_str(), (int)tr.size(), 65001, output, outputBytes, outputFmt)
+                             : g_origDxConvString6(input, inputBytes, effInFmt, output, outputBytes, outputFmt);
+                tl_in_dxconv = false;
+                return rc;
+            }
             tl_in_dxconv = false;
-            return rc;
         }
         return g_origDxConvString6(input, inputBytes, inputFmt, output, outputBytes, outputFmt);
     }
@@ -1820,11 +1859,40 @@ end
         hook_log("Wolf Save isolation seeded Save -> Save_TCNext files=" + std::to_string(copied));
     }
 
+    std::atomic<uint64_t> g_wolf_path_fixes{0};
+
     bool looks_like_filepath_ansi(const char* s, size_t len) {
-        if (len >= 3 && s[1] == ':' && (s[2] == '\\' || s[2] == '/')) return true;
-        for (size_t i = 0; i < len; ++i) {
-            if (s[i] == '\\' || s[i] == '/') return true;
+        if (!s || len < 2) return false;
+        // 1. 盘符绝对路径 (如 D:\... 或 C:/...) 或 UNC 路径 (\\...)
+        if (len >= 3 &&
+            ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) &&
+            s[1] == ':' && (s[2] == '\\' || s[2] == '/')) {
+            return true;
         }
+        if (len >= 2 && s[0] == '\\' && s[1] == '\\') return true;
+
+        // 2. 常见游戏资源相对路径前缀 (Data/, Save/, ./, ../)
+        auto starts_ci = [&](const char* pref) -> bool {
+            size_t plen = strlen(pref);
+            if (len < plen) return false;
+            for (size_t i = 0; i < plen; ++i) {
+                char a = s[i];
+                char b = pref[i];
+                if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+                if (a != b) return false;
+            }
+            return true;
+        };
+        if (starts_ci("data\\") || starts_ci("data/") ||
+            starts_ci("save\\") || starts_ci("save/") ||
+            starts_ci("save_tcnext\\") || starts_ci("save_tcnext/") ||
+            starts_ci(".\\") || starts_ci("./") ||
+            starts_ci("..\\") || starts_ci("../")) {
+            return true;
+        }
+
+        // 3. 已知资源/程序扩展名结尾（注意绝不把 Shift-JIS 尾字节 0x5C 如 ソ/能/表 误判为路径！）
         if (len >= 4) {
             std::string tail;
             size_t start = len > 8 ? len - 8 : 0;
@@ -1833,18 +1901,111 @@ end
                 if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
                 tail.push_back(c);
             }
-            if (tail.find(".wolf") != std::string::npos || tail.find(".dat") != std::string::npos ||
-                tail.find(".mps") != std::string::npos || tail.find(".png") != std::string::npos ||
-                tail.find(".jpg") != std::string::npos || tail.find(".bmp") != std::string::npos ||
-                tail.find(".ogg") != std::string::npos || tail.find(".wav") != std::string::npos ||
-                tail.find(".mp3") != std::string::npos || tail.find(".mid") != std::string::npos ||
-                tail.find(".ttf") != std::string::npos || tail.find(".ini") != std::string::npos ||
-                tail.find(".exe") != std::string::npos || tail.find(".dll") != std::string::npos ||
-                tail.find(".sav") != std::string::npos) {
-                return true;
+            static const char* kExts[] = {
+                ".wolf", ".dat", ".mps", ".png", ".jpg", ".jpeg", ".bmp",
+                ".ogg", ".wav", ".mp3", ".mid", ".midi", ".ttf", ".otf",
+                ".ini", ".exe", ".dll", ".sav", ".txt", ".log", ".mp4", ".avi", ".wmv",
+                ".common", ".project", ".tile"
+            };
+            for (const char* ext : kExts) {
+                size_t elen = strlen(ext);
+                if (tail.size() >= elen && tail.compare(tail.size() - elen, elen, ext) == 0) {
+                    return true;
+                }
             }
         }
         return false;
+    }
+
+    size_t wolf_match_exe_dir_acp_prefix(const char* s, size_t len) {
+        if (g_exe_dir_acp.empty() || len < g_exe_dir_acp.size()) return 0;
+        size_t plen = g_exe_dir_acp.size();
+        for (size_t i = 0; i < plen; ++i) {
+            unsigned char a = (unsigned char)s[i];
+            unsigned char b = (unsigned char)g_exe_dir_acp[i];
+            if (a == '/' || a == '\\') {
+                if (b != '/' && b != '\\') return 0;
+                continue;
+            }
+            if (a < 0x80 && b < 0x80) {
+                if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+            }
+            if (a != b) return 0;
+        }
+        if (len > plen && s[plen] != '\\' && s[plen] != '/') return 0;
+        return plen;
+    }
+
+    std::wstring decode_ansi_cp_orig(UINT cp, const char* s, size_t len) {
+        if (!s || len == 0 || !g_origMultiByteToWideChar) return L"";
+        int wlen = g_origMultiByteToWideChar(cp, 0, s, (int)len, nullptr, 0);
+        if (wlen <= 0 || wlen >= 4096) return L"";
+        std::wstring w((size_t)wlen, L'\0');
+        g_origMultiByteToWideChar(cp, 0, s, (int)len, &w[0], wlen);
+        return w;
+    }
+
+    // 解决中文 Windows (CP936) 下 WOLF RPG 混合编码路径难题：
+    // 例: "D:\[GBK:游戏]\SampleGame/Data/BGM/94_[SJIS:希望の光].ogg"
+    // 前缀按宿主系统真实路径 (g_exe_dir_w) 保真，后缀游戏资源名按 CP932 (Shift-JIS) 还原！
+    bool wolf_decode_mixed_path_to_wide(const char* s, size_t len, std::wstring& outW) {
+        if (!s || len == 0 || g_host_acp == 932 || !g_origMultiByteToWideChar) return false;
+        if (!has_non_ascii_bytes(s, len)) return false;
+
+        // 1) 命中游戏根目录前缀（包含中文父目录如 D:\游戏\SampleGame）
+        size_t pfx = wolf_match_exe_dir_acp_prefix(s, len);
+        if (pfx > 0) {
+            outW = g_exe_dir_w;
+            if (len > pfx) {
+                const char* tail = s + pfx;
+                size_t tailLen = len - pfx;
+                if (!has_non_ascii_bytes(tail, tailLen)) {
+                    for (size_t i = 0; i < tailLen; ++i) {
+                        outW.push_back((wchar_t)(unsigned char)tail[i]);
+                    }
+                } else {
+                    // 先检查本机是否真存在 CP_ACP 命名文件；否则按游戏原版 CP932 解码资源后缀
+                    std::wstring acpTail = decode_ansi_cp_orig(g_host_acp, tail, tailLen);
+                    std::wstring acpFull = g_exe_dir_w + acpTail;
+                    if (!acpTail.empty() && GetFileAttributesW(acpFull.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        outW = acpFull;
+                    } else {
+                        std::wstring sjisTail = decode_ansi_cp_orig(932, tail, tailLen);
+                        if (sjisTail.empty()) return false;
+                        outW += sjisTail;
+                    }
+                }
+            }
+            uint64_t n = g_wolf_path_fixes.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 15) {
+                hook_log("[WOLF_PATH #" + std::to_string(n) + "] -> " + wide_to_utf8(outW.c_str(), (int)outW.size()));
+            }
+            return true;
+        }
+
+        // 2) 其他绝对路径（如 C:\Users\中文名\... 或 C:\Windows\...）：绝不改 CP932，交还系统 CP936
+        if ((len >= 3 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' && (s[2] == '\\' || s[2] == '/')) ||
+            (len >= 2 && s[0] == '\\' && s[1] == '\\')) {
+            return false;
+        }
+
+        // 3) 相对资源路径（如 Data/BGM/94_希望の光_PoM.ogg 或 94_希望の光_PoM.ogg）
+        std::wstring acpRel = decode_ansi_cp_orig(g_host_acp, s, len);
+        if (!acpRel.empty()) {
+            std::wstring testLocal = g_exe_dir_w + L"\\" + acpRel;
+            if (GetFileAttributesW(testLocal.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                return false;
+            }
+        }
+        std::wstring sjisRel = decode_ansi_cp_orig(932, s, len);
+        if (sjisRel.empty()) return false;
+        outW = std::move(sjisRel);
+        uint64_t n = g_wolf_path_fixes.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 15) {
+            hook_log("[WOLF_PATH_REL #" + std::to_string(n) + "] -> " + wide_to_utf8(outW.c_str(), (int)outW.size()));
+        }
+        return true;
     }
 
     bool has_non_ascii_bytes(const char* s, size_t len) {
@@ -1865,12 +2026,41 @@ end
         if (!g_origMultiByteToWideChar) return 0;
         if (g_is_wolf.load(std::memory_order_relaxed) && !tl_in_mbtw &&
             lpMultiByteStr && cbMultiByte != 0 &&
-            (CodePage == 932 || CodePage == CP_ACP || CodePage == 0)) {
+            (CodePage == 932 || CodePage == 936 || CodePage == CP_ACP || CodePage == 0)) {
             bool includeNul = (cbMultiByte < 0);
             size_t srcLen = includeNul ? strnlen(lpMultiByteStr, 4096) : (size_t)cbMultiByte;
-            if (srcLen >= 2 && srcLen < 4096 &&
-                has_non_ascii_bytes(lpMultiByteStr, srcLen) &&
-                !looks_like_filepath_ansi(lpMultiByteStr, srcLen)) {
+            if (srcLen >= 2 && srcLen < 4096 && has_non_ascii_bytes(lpMultiByteStr, srcLen)) {
+                auto write_wide_out = [&](const std::wstring& wout) -> int {
+                    int wlen = (int)wout.size();
+                    int need = wlen + (includeNul ? 1 : 0);
+                    if (cchWideChar == 0) return need;
+                    if (lpWideCharStr && cchWideChar > 0) {
+                        int copyChars = wlen;
+                        if (includeNul) {
+                            if (copyChars >= cchWideChar) copyChars = cchWideChar - 1;
+                            if (copyChars > 0) memcpy(lpWideCharStr, wout.data(), (size_t)copyChars * sizeof(wchar_t));
+                            lpWideCharStr[copyChars] = L'\0';
+                            return copyChars + 1;
+                        } else {
+                            if (copyChars > cchWideChar) copyChars = cchWideChar;
+                            if (copyChars > 0) memcpy(lpWideCharStr, wout.data(), (size_t)copyChars * sizeof(wchar_t));
+                            return copyChars;
+                        }
+                    }
+                    return 0;
+                };
+
+                if (looks_like_filepath_ansi(lpMultiByteStr, srcLen)) {
+                    tl_in_mbtw = true;
+                    std::wstring fixedW;
+                    bool fixed = wolf_decode_mixed_path_to_wide(lpMultiByteStr, srcLen, fixedW);
+                    tl_in_mbtw = false;
+                    if (fixed && !fixedW.empty()) {
+                        return write_wide_out(fixedW);
+                    }
+                    return g_origMultiByteToWideChar(CodePage, dwFlags, lpMultiByteStr, cbMultiByte, lpWideCharStr, cchWideChar);
+                }
+
                 tl_in_mbtw = true;
                 // 用原始 CP932 解码日文原文（绝不递归调用自身）
                 int wlen = g_origMultiByteToWideChar(932, 0, lpMultiByteStr, (int)srcLen, nullptr, 0);
@@ -1885,25 +2075,13 @@ end
                         if (twlen > 0) {
                             std::wstring wtr((size_t)twlen, L'\0');
                             g_origMultiByteToWideChar(CP_UTF8, 0, tr.data(), (int)tr.size(), &wtr[0], twlen);
-                            int need = twlen + (includeNul ? 1 : 0);
                             tl_in_mbtw = false;
-                            if (cchWideChar == 0) {
-                                return need;
-                            }
-                            if (lpWideCharStr && cchWideChar > 0) {
-                                int copyChars = twlen;
-                                if (includeNul) {
-                                    if (copyChars >= cchWideChar) copyChars = cchWideChar - 1;
-                                    if (copyChars > 0) memcpy(lpWideCharStr, wtr.data(), (size_t)copyChars * sizeof(wchar_t));
-                                    lpWideCharStr[copyChars] = L'\0';
-                                    return copyChars + 1;
-                                } else {
-                                    if (copyChars > cchWideChar) copyChars = cchWideChar;
-                                    if (copyChars > 0) memcpy(lpWideCharStr, wtr.data(), (size_t)copyChars * sizeof(wchar_t));
-                                    return copyChars;
-                                }
-                            }
+                            return write_wide_out(wtr);
                         }
+                    } else if (CodePage == 936 || CodePage == CP_ACP || CodePage == 0) {
+                        // 中文 Windows 下未翻译的日文原文也按 CP932 输出，避免变成 GBK 乱码
+                        tl_in_mbtw = false;
+                        return write_wide_out(wsrc);
                     }
                 }
                 tl_in_mbtw = false;
@@ -1931,7 +2109,9 @@ end
                 wcsstr(pszFaceName, L"Meiryo") != nullptr ||
                 wcsstr(pszFaceName, L"\u30B4\u30B7\u30C3\u30AF") != nullptr ||
                 wcsstr(pszFaceName, L"\u660E\u671D") != nullptr ||
-                wcsstr(pszFaceName, L"\u30E1\u30A4\u30EA\u30AA") != nullptr) {
+                wcsstr(pszFaceName, L"\u30E1\u30A4\u30EA\u30AA") != nullptr ||
+                wcsstr(pszFaceName, L"\u3057\u306D\u304D\u3083\u3077\u3057\u3087\u3093") != nullptr ||
+                wcsstr(pszFaceName, L"cinecaption") != nullptr) {
                 patchedFace = L"Microsoft YaHei";
                 patchedCharSet = DEFAULT_CHARSET;
             }
@@ -2022,7 +2202,18 @@ end
             tl_in_createfile = true;
             std::string redir;
             bool changed = redirect_wolf_save_path_a(lpFileName, redir);
+            const char* eff = changed ? redir.c_str() : lpFileName;
+            size_t elen = strnlen(eff, 4096);
+            std::wstring fixedW;
+            bool fixedPath = g_origCreateFileW && elen > 0 && elen < 4096 &&
+                             wolf_decode_mixed_path_to_wide(eff, elen, fixedW);
             tl_in_createfile = false;
+            if (fixedPath && !fixedW.empty()) {
+                return g_origCreateFileW(
+                    fixedW.c_str(), dwDesiredAccess, dwShareMode,
+                    lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile
+                );
+            }
             if (changed) {
                 return g_origCreateFileA(
                     redir.c_str(), dwDesiredAccess, dwShareMode,
@@ -2670,6 +2861,14 @@ end
 
     DWORD WINAPI worker_thread_proc(LPVOID) {
         g_exe_dir_w = get_exe_dir_w();
+        g_host_acp = GetACP();
+        {
+            int acpLen = WideCharToMultiByte(g_host_acp, 0, g_exe_dir_w.c_str(), (int)g_exe_dir_w.size(), nullptr, 0, nullptr, nullptr);
+            if (acpLen > 0) {
+                g_exe_dir_acp.assign((size_t)acpLen, '\0');
+                WideCharToMultiByte(g_host_acp, 0, g_exe_dir_w.c_str(), (int)g_exe_dir_w.size(), &g_exe_dir_acp[0], acpLen, nullptr, nullptr);
+            }
+        }
         if (GetFileAttributesW((g_exe_dir_w + L"\\.tcnext\\debug_enabled").c_str()) != INVALID_FILE_ATTRIBUTES) {
             g_log_path_w = g_exe_dir_w + L"\\.tcnext\\native_hook.log";
         }

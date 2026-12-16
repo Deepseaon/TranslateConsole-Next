@@ -207,12 +207,20 @@ async fn mount_game_bridge(
                 )
                 .await?;
             }
-            let bridge_dll = if matches!(engine, EngineKind::UnityMono) {
-                UNITY_MONO_DLL
-            } else {
-                UNITY_IL2CPP_DLL
-            };
-            mount_unity_bridge(&game_dir, &engine, port, &state.auth_token, bridge_dll)?
+            // 已由 XUnity.AutoTranslator 接管 Unity 全文本框架，移除旧版轻量 WS 插件避免在 Unity 5.x CLR 2.0 崩溃或双重 Hook 冲突
+            let plugins_dir = std::path::PathBuf::from(&game_dir).join("BepInEx").join("plugins");
+            for old_dll in ["TCNextUnityPlugin.dll", "TCNextUnityIl2CppPlugin.dll"] {
+                let p = plugins_dir.join(old_dll);
+                if p.exists() {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+            std::path::PathBuf::from(&game_dir)
+                .join("BepInEx")
+                .join("config")
+                .join("AutoTranslatorConfig.ini")
+                .to_string_lossy()
+                .to_string()
         }
         EngineKind::RpgMakerXp
         | EngineKind::RpgMakerVx
@@ -823,8 +831,11 @@ async fn scan_static_texts(
     let source_lang = cfg_read.source_lang.clone();
     drop(cfg_read);
 
-    // 过滤掉本身已是目标语言（如已翻中文）的词条，不占扫描待翻队列
-    texts.retain(|t| !translator::is_already_target_language(t, &source_lang, &target_lang));
+    // 过滤掉技术噪声（路径/日志/资源名）以及本身已是目标语言（如已翻中文）的词条，不占扫描待翻队列
+    texts.retain(|t| {
+        !translator::is_non_translatable_tech_string(t)
+            && !translator::is_already_target_language(t, &source_lang, &target_lang)
+    });
 
     let existing = state.cache.export_json(&gid, &target_lang).unwrap_or_default();
     let total = texts.len();

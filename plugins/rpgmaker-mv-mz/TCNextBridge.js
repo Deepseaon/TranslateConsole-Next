@@ -15,13 +15,48 @@
     var pendingRequests = {};
     var translationCache = Object.create(null);
     var pendingTextsMap = Object.create(null);
-    var pendingTextsList = [];
+    var pendingHighList = [];
+    var pendingLookaheadList = [];
+    var inFlightBatches = 0;
+    var sceneEpoch = 1;
     var flushTimer = null;
+    var MAX_PENDING_HIGH = 24;
+    var MAX_PENDING_LOOKAHEAD = 48;
 
-    function addPendingText(t) {
-        if (!pendingTextsMap[t]) {
-            pendingTextsMap[t] = true;
-            pendingTextsList.push(t);
+    function totalPendingCount() {
+        return pendingHighList.length + pendingLookaheadList.length;
+    }
+
+    function addPendingText(t, highPriority) {
+        if (pendingTextsMap[t]) return;
+        pendingTextsMap[t] = true;
+        if (highPriority) {
+            // 当前画面正在渲染的文字插入队首优先翻译，超限时淘汰最旧条目
+            pendingHighList.unshift(t);
+            while (pendingHighList.length > MAX_PENDING_HIGH) {
+                var dropped = pendingHighList.pop();
+                if (dropped) delete pendingTextsMap[dropped];
+            }
+        } else {
+            // 前后页预读/系统通用 UI 放低优先级队列，严格限制长度绝不下钻全库
+            if (pendingLookaheadList.length >= MAX_PENDING_LOOKAHEAD) {
+                var old = pendingLookaheadList.shift();
+                if (old) delete pendingTextsMap[old];
+            }
+            pendingLookaheadList.push(t);
+        }
+    }
+
+    function onSceneChanged() {
+        sceneEpoch++;
+        // 切换界面/场景时立刻淘汰旧画面积压，仅保留最多 2 条保证前后连贯
+        while (pendingHighList.length > 2) {
+            var d1 = pendingHighList.pop();
+            if (d1) delete pendingTextsMap[d1];
+        }
+        while (pendingLookaheadList.length > 0) {
+            var d2 = pendingLookaheadList.pop();
+            if (d2) delete pendingTextsMap[d2];
         }
     }
 
@@ -219,7 +254,7 @@
                 gameName: computeGameId(),
                 gameId: computeGameId()
             }, function () {
-                if (pendingTextsList.length > 0) {
+                if (totalPendingCount() > 0) {
                     scheduleFlush();
                 }
             });
@@ -348,44 +383,68 @@
     }
 
     function scheduleFlush() {
-        if (flushTimer || pendingTextsList.length === 0) return;
+        if (flushTimer || totalPendingCount() === 0) return;
+        if (inFlightBatches >= 3) return;
         flushTimer = setTimeout(function () {
             flushTimer = null;
-            if (pendingTextsList.length === 0) return;
+            if (totalPendingCount() === 0) return;
             if (!ws || ws.readyState !== 1) return;
-            var batch = pendingTextsList.splice(0, 20);
-            for (var b = 0; b < batch.length; b++) {
-                delete pendingTextsMap[batch[b]];
+            if (inFlightBatches >= 3) return;
+
+            // 严格优先抽取当前画面文字（最多 10 条/批），再补少量前后页预读
+            var batch = [];
+            while (batch.length < 10 && pendingHighList.length > 0) {
+                var h = pendingHighList.shift();
+                delete pendingTextsMap[h];
+                if (!translationCache[h] && !translatedSet[h]) batch.push(h);
+            }
+            while (batch.length < 10 && pendingLookaheadList.length > 0) {
+                var l = pendingLookaheadList.shift();
+                delete pendingTextsMap[l];
+                if (!translationCache[l] && !translatedSet[l]) batch.push(l);
+            }
+            if (batch.length === 0) {
+                if (totalPendingCount() > 0) scheduleFlush();
+                return;
             }
 
-            sendRpc('text.batchTranslate', { texts: batch }, function (res) {
-                if (res && Array.isArray(res.translations)) {
+            inFlightBatches++;
+            var batchEpoch = sceneEpoch;
+            sendRpc('text.batchTranslate', { sceneEpoch: batchEpoch, texts: batch }, function (res) {
+                inFlightBatches = Math.max(0, inFlightBatches - 1);
+                if (res && !res.paused && Array.isArray(res.translations)) {
                     var changed = false;
                     for (var i = 0; i < batch.length; i++) {
-                        if (res.translations[i]) {
-                            translationCache[batch[i]] = res.translations[i];
-                            translatedSet[res.translations[i]] = true;
+                        var tr = res.translations[i];
+                        if (tr && tr !== batch[i]) {
+                            translationCache[batch[i]] = tr;
+                            translatedSet[tr] = true;
                             changed = true;
                         }
                     }
                     if (changed) scheduleSceneRefresh();
                 }
-                if (pendingTextsList.length > 0) {
+                if (totalPendingCount() > 0) {
                     scheduleFlush();
                 }
             });
 
-            if (pendingTextsList.length > 0) {
+            if (totalPendingCount() > 0 && inFlightBatches < 3) {
                 scheduleFlush();
             }
-        }, 40);
+        }, 25);
     }
 
-    function translateSync(text) {
+    function translateSync(text, highPriority) {
         if (typeof text !== 'string' || !text.trim()) return text;
         if (/^[\d\s.,:/+\-%()[\]{}!！?？~～・…―—_]+$/.test(text)) return text;
+        var trimmed = text.trim();
+        if (trimmed === 'HP' || trimmed === 'MP' || trimmed === 'TP' || trimmed === 'LV' || trimmed === 'Lv' || trimmed === 'EXP' || trimmed === 'OK' || trimmed === 'ON' || trimmed === 'OFF') {
+            return text;
+        }
         if (translatedSet[text]) return text;
         if (translationCache[text]) return translationCache[text];
+        var isHigh = (highPriority !== false);
 
         // 多行文本兜底：如果整段尚未命中，尝试逐行查缓存拼接，同时仍将整段入队做上下文润色
         if (text.indexOf('\n') !== -1) {
@@ -398,13 +457,13 @@
                 }
                 return ln;
             });
-            addPendingText(text);
+            addPendingText(text, isHigh);
             scheduleFlush();
             if (hitAny) return mapped.join('\n');
             return text;
         }
 
-        addPendingText(text);
+        addPendingText(text, isHigh);
         scheduleFlush();
         return text;
     }
@@ -493,30 +552,29 @@
         }
     }
 
-    // 在 DataManager.onLoad 阶段自动翻译数据库对象 (物品/武器/防具/技能/角色/职业/敌人/系统词条)
+    // DataManager.onLoad：实时翻译模式下严禁下钻遍历全部道具/技能/敌人/状态数据库！
+    // 1) 对已缓存词条直接 0 延迟回填数据库；
+    // 2) 仅对 $dataSystem.terms 的通用系统 UI（标题/菜单命令/基础属性，约 30~40 词）做轻量按需翻译，其余物品/技能等在玩家实际打开对应页面绘制时即时翻译。
     if (typeof DataManager !== 'undefined') {
         var _dmOnLoad = DataManager.onLoad;
         if (_dmOnLoad) {
             DataManager.onLoad = function (object) {
                 _dmOnLoad.call(this, object);
                 try {
-                    if (Array.isArray(object)) {
-                        var fields = ['name', 'description', 'profile', 'nickname', 'message1', 'message2', 'message3', 'message4'];
-                        for (var i = 1; i < object.length; i++) {
-                            var row = object[i];
-                            if (!row || typeof row !== 'object') continue;
-                            for (var f = 0; f < fields.length; f++) {
-                                var key = fields[f];
-                                if (typeof row[key] === 'string' && row[key].trim()) {
-                                    row[key] = translateSync(row[key]);
-                                }
-                            }
+                    // 已有本地缓存的直接瞬间回填，绝不触发任何网络翻译请求
+                    applyCacheToDatabase(object);
+                    if (object && typeof object === 'object' && object.terms) {
+                        if (typeof object.gameTitle === 'string' && object.gameTitle.trim()) {
+                            translateSync(object.gameTitle, false);
                         }
-                    } else if (object && typeof object === 'object' && object.terms && object.terms.commands) {
-                        var cmds = object.terms.commands;
-                        for (var c = 0; c < cmds.length; c++) {
-                            if (typeof cmds[c] === 'string' && cmds[c].trim()) {
-                                cmds[c] = translateSync(cmds[c]);
+                        var uiGroups = ['commands', 'basic', 'params'];
+                        for (var g = 0; g < uiGroups.length; g++) {
+                            var arr = object.terms[uiGroups[g]];
+                            if (!Array.isArray(arr)) continue;
+                            for (var c = 0; c < arr.length; c++) {
+                                if (typeof arr[c] === 'string' && arr[c].trim()) {
+                                    arr[c] = translateSync(arr[c], false);
+                                }
                             }
                         }
                     }
@@ -525,13 +583,24 @@
         }
     }
 
-    // Hook Game_Message（对话、说话人名、选项实时拦截与替换）
+    // Hook Window_Help（选中物品/技能时立即高优先级翻译当前说明栏）
+    if (typeof Window_Help !== 'undefined' && Window_Help.prototype.setText) {
+        var _helpSetText = Window_Help.prototype.setText;
+        Window_Help.prototype.setText = function (text) {
+            try {
+                if (typeof text === 'string') text = translateSync(text, true);
+            } catch (e) {}
+            return _helpSetText.call(this, text);
+        };
+    }
+
+    // Hook Game_Message（当前对话、说话人名、选项均走最高优先级队列）
     if (typeof Game_Message !== 'undefined') {
         var _gmAdd = Game_Message.prototype.add;
         if (_gmAdd) {
             Game_Message.prototype.add = function (text) {
                 try {
-                    if (typeof text === 'string') text = translateSync(text);
+                    if (typeof text === 'string') text = translateSync(text, true);
                 } catch (e) {}
                 return _gmAdd.call(this, text);
             };
@@ -540,7 +609,7 @@
         if (_gmSetSpeaker) {
             Game_Message.prototype.setSpeakerName = function (speakerName) {
                 try {
-                    if (typeof speakerName === 'string') speakerName = translateSync(speakerName);
+                    if (typeof speakerName === 'string') speakerName = translateSync(speakerName, true);
                 } catch (e) {}
                 return _gmSetSpeaker.call(this, speakerName);
             };
@@ -551,7 +620,7 @@
                 try {
                     if (Array.isArray(choices)) {
                         choices = choices.map(function (c) {
-                            return typeof c === 'string' ? translateSync(c) : c;
+                            return typeof c === 'string' ? translateSync(c, true) : c;
                         });
                     }
                 } catch (e) {}
@@ -560,46 +629,58 @@
         }
     }
 
-    // 进入地图时预扫描本图所有事件对话与选项（合并连续 401/405 段落，消除首句延迟）
-    if (typeof Game_Map !== 'undefined') {
-        var _mapSetup = Game_Map.prototype.setup;
-        Game_Map.prototype.setup = function (mapId) {
-            _mapSetup.call(this, mapId);
+    // 精准 ±2 页局部预读（绝不扫描整张地图所有事件！仅在玩家实际触发对话时，往后最多预读紧邻的 2 页对白/选项）
+    if (typeof Game_Interpreter !== 'undefined' && Game_Interpreter.prototype.command101) {
+        var _cmd101 = Game_Interpreter.prototype.command101;
+        Game_Interpreter.prototype.command101 = function () {
             try {
-                if (typeof $dataMap !== 'undefined' && $dataMap && Array.isArray($dataMap.events)) {
-                    $dataMap.events.forEach(function (ev) {
-                        if (!ev || !Array.isArray(ev.pages)) return;
-                        ev.pages.forEach(function (page) {
-                            if (!page || !Array.isArray(page.list)) return;
-                            var list = page.list;
-                            for (var idx = 0; idx < list.length; idx++) {
-                                var cmd = list[idx];
-                                if (!cmd || !cmd.parameters) continue;
-                                if (cmd.code === 401 || cmd.code === 405) {
-                                    var block = [];
-                                    var code = cmd.code;
-                                    while (idx < list.length && list[idx] && list[idx].code === code && list[idx].parameters && typeof list[idx].parameters[0] === 'string') {
-                                        var ln = list[idx].parameters[0];
-                                        block.push(ln);
-                                        translateSync(ln);
-                                        idx++;
-                                    }
-                                    if (block.length > 1) {
-                                        translateSync(block.join('\n'));
-                                    }
-                                    idx--;
-                                } else if (cmd.code === 101 && typeof cmd.parameters[4] === 'string' && cmd.parameters[4].trim()) {
-                                    translateSync(cmd.parameters[4]);
-                                } else if (cmd.code === 102 && Array.isArray(cmd.parameters[0])) {
-                                    cmd.parameters[0].forEach(function (choice) {
-                                        if (typeof choice === 'string') translateSync(choice);
-                                    });
-                                }
+                var list = this._list;
+                var startIdx = typeof this._index === 'number' ? this._index : 0;
+                if (Array.isArray(list) && startIdx >= 0) {
+                    var pagesAhead = 0;
+                    var maxSteps = Math.min(list.length, startIdx + 36);
+                    var i = startIdx;
+                    var curPageBlock = [];
+                    while (i < maxSteps && pagesAhead <= 2) {
+                        var cmd = list[i];
+                        if (!cmd || !cmd.parameters) { i++; continue; }
+                        if (cmd.code === 101) {
+                            if (curPageBlock.length > 1) {
+                                translateSync(curPageBlock.join('\n'), pagesAhead === 0);
                             }
-                        });
-                    });
+                            curPageBlock = [];
+                            if (typeof cmd.parameters[4] === 'string' && cmd.parameters[4].trim()) {
+                                translateSync(cmd.parameters[4], pagesAhead === 0);
+                            }
+                            pagesAhead++;
+                            i++;
+                        } else if (cmd.code === 401 || cmd.code === 405) {
+                            var ln = cmd.parameters[0];
+                            if (typeof ln === 'string' && ln.trim()) {
+                                curPageBlock.push(ln);
+                                translateSync(ln, pagesAhead <= 1);
+                            }
+                            i++;
+                        } else if (cmd.code === 102 && Array.isArray(cmd.parameters[0])) {
+                            cmd.parameters[0].forEach(function (ch) {
+                                if (typeof ch === 'string' && ch.trim()) {
+                                    translateSync(ch, pagesAhead <= 1);
+                                }
+                            });
+                            break;
+                        } else if (cmd.code === 0 || cmd.code === 115 || cmd.code === 117 || cmd.code === 201) {
+                            // 遇到事件结束/跳转/公共事件/切换地图即停止预读，绝不下钻
+                            break;
+                        } else {
+                            i++;
+                        }
+                    }
+                    if (curPageBlock.length > 1) {
+                        translateSync(curPageBlock.join('\n'), pagesAhead <= 1);
+                    }
                 }
             } catch (e) {}
+            return _cmd101.apply(this, arguments);
         };
     }
 
@@ -1072,6 +1153,15 @@
     }
 
     if (typeof SceneManager !== 'undefined') {
+        ['goto', 'push', 'pop'].forEach(function (fnName) {
+            var origFn = SceneManager[fnName];
+            if (typeof origFn === 'function') {
+                SceneManager[fnName] = function () {
+                    onSceneChanged();
+                    return origFn.apply(this, arguments);
+                };
+            }
+        });
         var _updateMain = SceneManager.updateMain;
         SceneManager.updateMain = function () {
             _updateMain.call(this);

@@ -259,8 +259,9 @@ async fn handle_connection(
                             results[idx] = cached;
                             continue;
                         }
-                        // 2. 已是中文/目标语言或过旧场景陈旧批次，直接透传不占管线
+                        // 2. 已是中文/目标语言、技术噪声（路径/日志/堆栈/资源名）或过旧场景陈旧批次，直接透传不占管线
                         if is_stale_scene
+                            || crate::translator::is_non_translatable_tech_string(text)
                             || crate::translator::is_already_target_language(
                                 text,
                                 &config.source_lang,
@@ -448,17 +449,52 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
 
+fn should_bypass_xuat_non_game_text(text: &str) -> bool {
+    crate::translator::is_non_translatable_tech_string(text)
+}
+
+async fn write_http_response(
+    stream: &mut tokio::net::TcpStream,
+    status_line: &str,
+    body: &str,
+) -> Result<(), String> {
+    let body_bytes = body.as_bytes();
+    let header = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream
+        .write_all(header.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(body_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 async fn handle_http_request(
     app: AppHandle,
     state: Arc<AppSharedState>,
     mut stream: tokio::net::TcpStream,
 ) -> Result<(), String> {
-    let mut buf = vec![0u8; 32768];
-    let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
-    if n == 0 {
+    let mut raw_req = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        raw_req.extend_from_slice(&chunk[..n]);
+        if raw_req.windows(4).any(|w| w == b"\r\n\r\n") || raw_req.len() >= 65536 {
+            break;
+        }
+    }
+    if raw_req.is_empty() {
         return Ok(());
     }
-    let req_str = String::from_utf8_lossy(&buf[..n]);
+    let req_str = String::from_utf8_lossy(&raw_req);
     let first_line = req_str.lines().next().unwrap_or("");
     let path_and_query = first_line.split_whitespace().nth(1).unwrap_or("/");
 
@@ -489,32 +525,47 @@ async fn handle_http_request(
         }
     }
 
-    let body = if let Some(text) = text_param.filter(|s| !s.trim().is_empty()) {
-        let config = state.config.read().await.clone();
-        let target_lang = config.target_lang.clone();
-        let game_id = match game_id_param {
-            Some(g) if !g.is_empty() => g,
-            _ => state.active_game_id.read().await.clone(),
-        };
+    let Some(text) = text_param.filter(|s| !s.trim().is_empty()) else {
+        return write_http_response(&mut stream, "200 OK", "TC-Next XUAT Endpoint Ready").await;
+    };
 
-        // Unity XUnity.AutoTranslator 通过 HTTP 接入时同步点亮顶部“已接入”状态
-        let need_status_update = state.connected_client.read().await.is_none();
-        if need_status_update {
-            state.logger.info(
-                Some(&app),
-                "HTTP_XUAT",
-                format!("检测到 Unity XUnity.AutoTranslator 接入: gameId={game_id}"),
-            );
-            *state.connected_client.write().await = Some(format!("Unity ({game_id})"));
-            *state.connected_engine.write().await = Some("unity_xuat".to_string());
-            *state.active_game_id.write().await = game_id.clone();
-            let _ = app.emit("ws:status", state.status());
-        }
+    let config = state.config.read().await.clone();
+    let target_lang = config.target_lang.clone();
+    let game_id = match game_id_param {
+        Some(g) if !g.is_empty() => g,
+        _ => state.active_game_id.read().await.clone(),
+    };
 
-        let live_mode = state.live_translate_mode.load(Ordering::Relaxed);
-        if live_mode == 2 {
-            text
-        } else if let Some(hit) = state.cache.get(&game_id, &text, &target_lang) {
+    // Unity XUnity.AutoTranslator 通过 HTTP 接入时同步点亮顶部“已接入”状态
+    let need_status_update = state.connected_client.read().await.is_none();
+    if need_status_update {
+        state.logger.info(
+            Some(&app),
+            "HTTP_XUAT",
+            format!("检测到 Unity XUnity.AutoTranslator 接入: gameId={game_id}"),
+        );
+        *state.connected_client.write().await = Some(format!("Unity ({game_id})"));
+        *state.connected_engine.write().await = Some("unity_xuat".to_string());
+        *state.active_game_id.write().await = game_id.clone();
+        let _ = app.emit("ws:status", state.status());
+    }
+
+    // 非游戏调试/路径文本直接原样返回，不浪费大模型额度也不写入缓存
+    if should_bypass_xuat_non_game_text(&text) {
+        return write_http_response(&mut stream, "200 OK", &text).await;
+    }
+
+    let live_mode = state.live_translate_mode.load(Ordering::Relaxed);
+    if live_mode == 2 {
+        // 已停止：返回 503，严禁返回 200+原文 否则 XUnity 会将 "原文=原文" 永久写入本地字典！
+        return write_http_response(&mut stream, "503 Service Unavailable", "TC-Next stopped").await;
+    }
+
+    let has_kana = crate::translator::count_japanese_kana(&text) > 0;
+    if let Some(hit) = state.cache.get(&game_id, &text, &target_lang) {
+        // 自动跳过旧版本遗留的 “日文原文=日文原文” 坏缓存，允许重新翻译覆盖
+        let is_stale_echo = hit.trim() == text.trim() && (has_kana || text.contains('<'));
+        if !is_stale_echo {
             let _ = app.emit(
                 "translation:entry",
                 TranslationEntry {
@@ -525,54 +576,61 @@ async fn handle_http_request(
                     timestamp: Local::now().format("%H:%M:%S").to_string(),
                 },
             );
-            hit
-        } else if live_mode == 1 {
-            text
-        } else {
-            let ctx_snapshot = state.context_window.read().await.clone();
-            match translate_batch_with_context(&state.http, &config, &[text.clone()], &ctx_snapshot).await {
-                Ok(mut list) if !list.is_empty() => {
-                    let trans = list.remove(0);
-                    let provider_label = format!("{:?}", config.active_provider);
-                    let _ = state
-                        .cache
-                        .put(&game_id, &text, &trans, &target_lang, &provider_label);
-                    {
-                        let mut ctx_write = state.context_window.write().await;
-                        ctx_write.push((text.clone(), trans.clone()));
-                        if ctx_write.len() > 6 {
-                            ctx_write.remove(0);
-                        }
-                    }
-                    let _ = app.emit(
-                        "translation:entry",
-                        TranslationEntry {
-                            source: text,
-                            translated: trans.clone(),
-                            provider: provider_label,
-                            cached: false,
-                            timestamp: Local::now().format("%H:%M:%S").to_string(),
-                        },
-                    );
-                    trans
-                }
-                Ok(_) => text,
-                Err(err) => {
-                    let _ = app.emit("translation:error", err);
-                    text
+            return write_http_response(&mut stream, "200 OK", &hit).await;
+        }
+    }
+
+    if live_mode == 1 {
+        // 暂停态未命中缓存：返回 503 防止 XUnity 写入 "原文=原文" 污染字典
+        return write_http_response(&mut stream, "503 Service Unavailable", "TC-Next paused").await;
+    }
+
+    let ctx_snapshot = state.context_window.read().await.clone();
+    match translate_batch_with_context(&state.http, &config, &[text.clone()], &ctx_snapshot).await {
+        Ok(mut list) if !list.is_empty() => {
+            let trans = list.remove(0);
+            // 若原文含日文假名但返回结果与原文完全相同，说明翻译未生效，返回 503 防止污染 XUnity 字典
+            if trans.trim().is_empty() || (trans.trim() == text.trim() && has_kana) {
+                state.logger.warn(
+                    Some(&app),
+                    "HTTP_XUAT",
+                    format!("XUAT 译文与日文原文一致，拒绝写入字典以防污染: {}", text.chars().take(40).collect::<String>()),
+                );
+                return write_http_response(&mut stream, "503 Service Unavailable", "Untranslated echo").await;
+            }
+            let provider_label = format!("{:?}", config.active_provider);
+            let _ = state
+                .cache
+                .put(&game_id, &text, &trans, &target_lang, &provider_label);
+            {
+                let mut ctx_write = state.context_window.write().await;
+                ctx_write.push((text.clone(), trans.clone()));
+                if ctx_write.len() > 6 {
+                    ctx_write.remove(0);
                 }
             }
+            let _ = app.emit(
+                "translation:entry",
+                TranslationEntry {
+                    source: text,
+                    translated: trans.clone(),
+                    provider: provider_label,
+                    cached: false,
+                    timestamp: Local::now().format("%H:%M:%S").to_string(),
+                },
+            );
+            write_http_response(&mut stream, "200 OK", &trans).await
         }
-    } else {
-        "TC-Next XUAT Endpoint Ready".to_string()
-    };
-
-    let body_bytes = body.as_bytes();
-    let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body_bytes.len()
-    );
-    stream.write_all(header.as_bytes()).await.map_err(|e| e.to_string())?;
-    stream.write_all(body_bytes).await.map_err(|e| e.to_string())?;
-    Ok(())
+        Ok(_) => write_http_response(&mut stream, "503 Service Unavailable", "Empty translation").await,
+        Err(err) => {
+            state.logger.error(
+                Some(&app),
+                "HTTP_XUAT",
+                format!("XUAT 翻译请求失败: {err}"),
+            );
+            let _ = app.emit("translation:error", err.clone());
+            // 严禁在报错时返回 HTTP 200 + 原文，必须返回 503 让 XUnity 稍后重试而不是永久写死 "原文=原文"！
+            write_http_response(&mut stream, "503 Service Unavailable", &err).await
+        }
+    }
 }
