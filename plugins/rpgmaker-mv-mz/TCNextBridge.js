@@ -17,11 +17,14 @@
     var pendingTextsMap = Object.create(null);
     var pendingHighList = [];
     var pendingLookaheadList = [];
-    var inFlightBatches = 0;
+    var inFlightHigh = 0;
+    var inFlightLow = 0;
     var sceneEpoch = 1;
     var flushTimer = null;
     var MAX_PENDING_HIGH = 24;
-    var MAX_PENDING_LOOKAHEAD = 48;
+    var MAX_PENDING_LOOKAHEAD = 16;
+    var trackedBitmaps = [];
+    var inWindowDrawDepth = 0;
 
     function totalPendingCount() {
         return pendingHighList.length + pendingLookaheadList.length;
@@ -38,7 +41,7 @@
                 if (dropped) delete pendingTextsMap[dropped];
             }
         } else {
-            // 前后页预读/系统通用 UI 放低优先级队列，严格限制长度绝不下钻全库
+            // 前后页预读放低优先级队列，严格限制长度绝不下钻全库
             if (pendingLookaheadList.length >= MAX_PENDING_LOOKAHEAD) {
                 var old = pendingLookaheadList.shift();
                 if (old) delete pendingTextsMap[old];
@@ -49,6 +52,7 @@
 
     function onSceneChanged() {
         sceneEpoch++;
+        trackedBitmaps = [];
         // 切换界面/场景时立刻淘汰旧画面积压，仅保留最多 2 条保证前后连贯
         while (pendingHighList.length > 2) {
             var d1 = pendingHighList.pop();
@@ -352,6 +356,210 @@
         } catch (e) {}
     }
 
+    function lookupParagraphTranslation(origJoined, origLines) {
+        if (origJoined && translationCache[origJoined] && translationCache[origJoined] !== origJoined) {
+            return translationCache[origJoined];
+        }
+        if (Array.isArray(origLines) && origLines.length > 0) {
+            var anyChanged = false;
+            var allFound = true;
+            var mapped = origLines.map(function (ln) {
+                if (!ln || !ln.trim()) return ln;
+                if (translationCache[ln] && translationCache[ln] !== ln) {
+                    anyChanged = true;
+                    return translationCache[ln];
+                }
+                allFound = false;
+                return ln;
+            });
+            if (anyChanged && allFound) return mapped.join('\n');
+        }
+        return null;
+    }
+
+    function liveRedrawMessageWindow(win) {
+        if (!win || !win.visible || !win.contents) return;
+        if (typeof win.isOpen === 'function' && !win.isOpen() && !(typeof win.isOpening === 'function' && win.isOpening())) {
+            return;
+        }
+        // 同步刷新 MZ 说话人名框
+        try {
+            if (win._nameBoxWindow && typeof $gameMessage !== 'undefined' && $gameMessage && $gameMessage.__tcOrigSpeaker) {
+                var spOrig = $gameMessage.__tcOrigSpeaker;
+                var spTr = translationCache[spOrig];
+                if (spTr && spTr !== spOrig && win._nameBoxWindow.__tcAppliedSpeaker !== spTr) {
+                    win._nameBoxWindow.__tcAppliedSpeaker = spTr;
+                    if (typeof win._nameBoxWindow.setName === 'function') {
+                        win._nameBoxWindow.setName(spTr);
+                    }
+                }
+            }
+        } catch (eSp) {}
+
+        if (win.__tcAppliedTranslation || !win.__tcOrigJoined) return;
+        var newText = lookupParagraphTranslation(win.__tcOrigJoined, win.__tcOrigLines);
+        if (!newText || newText === win.__tcOrigJoined) return;
+
+        // 在当前已打开的对话框中就地瞬间替换成中文（静音、无闪烁、不跳过玩家翻页）
+        var origPlaySe = (typeof AudioManager !== 'undefined' && AudioManager) ? AudioManager.playSe : null;
+        var origStartWait = win.startWait;
+        var origStartPause = win.startPause;
+        var origWaitCount = win._waitCount || 0;
+        var wasPaused = Boolean(win.pause);
+        var wasWaitingText = Boolean(win._textState);
+        try {
+            if (origPlaySe) AudioManager.playSe = function () {};
+            if (typeof win.startWait === 'function') win.startWait = function () {};
+            if (typeof win.startPause === 'function') win.startPause = function () {};
+            win._showFast = true;
+            win._lineShowFast = true;
+            win._waitCount = 0;
+
+            if (IS_MZ && typeof win.createTextState === 'function') {
+                win.contents.clear();
+                if (typeof win.resetFontSettings === 'function') win.resetFontSettings();
+                var startX = 0;
+                try {
+                    startX = typeof win.newLineX === 'function' ? win.newLineX({ rtl: false }) : 0;
+                } catch (eX) {
+                    startX = (typeof $gameMessage !== 'undefined' && $gameMessage && $gameMessage.faceName && $gameMessage.faceName()) ? 168 : 0;
+                }
+                var ts = win.createTextState(newText, startX, 0, 0);
+                ts.startX = startX;
+                win._textState = ts;
+                if (typeof win.drawMessageFace === 'function') {
+                    try { win.drawMessageFace(); } catch (eF) {}
+                }
+                var guard = 0;
+                while (ts.index < ts.text.length && guard < 4096) {
+                    win.processCharacter(ts);
+                    guard++;
+                }
+                win._textState = null;
+            } else if (typeof win.newPage === 'function' && typeof win.processCharacter === 'function') {
+                var mvTs = { index: 0, text: win.convertEscapeCharacters(newText) };
+                win._textState = mvTs;
+                win.newPage(mvTs);
+                var guardMv = 0;
+                while (mvTs.index < mvTs.text.length && guardMv < 4096) {
+                    win.processCharacter(mvTs);
+                    guardMv++;
+                }
+                win._textState = null;
+            }
+            win.__tcAppliedTranslation = true;
+            win._waitCount = 0;
+            // 若原本正在等待玩家按键翻页，保持 pause=true 让玩家看完中文再按确认
+            if (wasPaused || wasWaitingText) {
+                win.pause = true;
+            }
+        } catch (eMsg) {
+            win._waitCount = origWaitCount;
+        } finally {
+            if (origPlaySe) AudioManager.playSe = origPlaySe;
+            if (origStartWait) win.startWait = origStartWait;
+            if (origStartPause) win.startPause = origStartPause;
+        }
+    }
+
+    function liveRedrawTrackedBitmaps() {
+        for (var i = trackedBitmaps.length - 1; i >= 0; i--) {
+            var bmp = trackedBitmaps[i];
+            if (!bmp || !bmp.__tcDraws || bmp.__tcDraws.length === 0) {
+                trackedBitmaps.splice(i, 1);
+                continue;
+            }
+            var draws = bmp.__tcDraws;
+            var remaining = [];
+            for (var j = 0; j < draws.length; j++) {
+                var d = draws[j];
+                var tr = translationCache[d.orig];
+                if (tr && tr !== d.orig) {
+                    try {
+                        var oldFace = bmp.fontFace;
+                        var oldSize = bmp.fontSize;
+                        var oldColor = bmp.textColor;
+                        var oldOutColor = bmp.outlineColor;
+                        var oldOutWidth = bmp.outlineWidth;
+                        bmp.fontFace = d.fontFace;
+                        bmp.fontSize = d.fontSize;
+                        bmp.textColor = d.textColor;
+                        bmp.outlineColor = d.outlineColor;
+                        bmp.outlineWidth = d.outlineWidth;
+                        var clearW = d.maxWidth && d.maxWidth > 0 ? d.maxWidth : bmp.width;
+                        var clearH = d.lineHeight && d.lineHeight > 0 ? d.lineHeight : (d.fontSize + 8);
+                        if (typeof bmp.clearRect === 'function') {
+                            bmp.clearRect(d.x, d.y, clearW, clearH);
+                        }
+                        if (_origBitmapDrawText) {
+                            _origBitmapDrawText.call(bmp, tr, d.x, d.y, d.maxWidth, d.lineHeight, d.align);
+                        }
+                        bmp.fontFace = oldFace;
+                        bmp.fontSize = oldSize;
+                        bmp.textColor = oldColor;
+                        bmp.outlineColor = oldOutColor;
+                        bmp.outlineWidth = oldOutWidth;
+                    } catch (eB) {}
+                } else {
+                    remaining.push(d);
+                }
+            }
+            bmp.__tcDraws = remaining;
+            if (remaining.length === 0) trackedBitmaps.splice(i, 1);
+        }
+    }
+
+    function walkAndRefreshWindows(container, depth) {
+        if (!container || depth > 5 || !Array.isArray(container.children)) return;
+        for (var i = 0; i < container.children.length; i++) {
+            var child = container.children[i];
+            if (!child || !child.visible) continue;
+            if (typeof Window_Message !== 'undefined' && child instanceof Window_Message) {
+                liveRedrawMessageWindow(child);
+                continue;
+            }
+            if (typeof Window_ChoiceList !== 'undefined' && child instanceof Window_ChoiceList) {
+                try {
+                    if (typeof $gameMessage !== 'undefined' && $gameMessage && Array.isArray($gameMessage.__tcOrigChoices)) {
+                        var updatedChoice = false;
+                        for (var c = 0; c < $gameMessage.__tcOrigChoices.length; c++) {
+                            var oc = $gameMessage.__tcOrigChoices[c];
+                            if (translationCache[oc] && $gameMessage._choices[c] !== translationCache[oc]) {
+                                $gameMessage._choices[c] = translationCache[oc];
+                                updatedChoice = true;
+                            }
+                        }
+                        if (updatedChoice) {
+                            if (typeof child.refresh === 'function') child.refresh();
+                            if (typeof child.updatePlacement === 'function') child.updatePlacement();
+                        }
+                    }
+                } catch (eC) {}
+                continue;
+            }
+            if (typeof Window_Help !== 'undefined' && child instanceof Window_Help) {
+                try {
+                    if (child.__tcOrigHelpText) {
+                        var hTr = translationCache[child.__tcOrigHelpText];
+                        if (hTr && hTr !== child._text) {
+                            child.setText(hTr);
+                        }
+                    } else if (typeof child.refresh === 'function') {
+                        child.refresh();
+                    }
+                } catch (eH) {}
+                continue;
+            }
+            if (typeof Window_Base !== 'undefined' && child instanceof Window_Base) {
+                if (typeof child.refresh === 'function') {
+                    try { child.refresh(); } catch (eW) {}
+                }
+                continue;
+            }
+            walkAndRefreshWindows(child, depth + 1);
+        }
+    }
+
     function scheduleSceneRefresh() {
         if (refreshTimer) return;
         refreshTimer = setTimeout(function () {
@@ -366,73 +574,81 @@
                 if (typeof $dataClasses !== 'undefined' && $dataClasses) applyCacheToDatabase($dataClasses);
                 if (typeof $dataEnemies !== 'undefined' && $dataEnemies) applyCacheToDatabase($dataEnemies);
 
-                if (typeof SceneManager !== 'undefined' && SceneManager._scene && SceneManager._scene._windowLayer) {
-                    var children = SceneManager._scene._windowLayer.children || [];
-                    for (var i = 0; i < children.length; i++) {
-                        var win = children[i];
-                        if (!win || !win.visible) continue;
-                        // 避免打断正在逐字输出的对话框
-                        if (typeof Window_Message !== 'undefined' && win instanceof Window_Message) continue;
-                        if (typeof win.refresh === 'function') {
-                            try { win.refresh(); } catch (e1) {}
+                if (typeof SceneManager !== 'undefined' && SceneManager._scene) {
+                    walkAndRefreshWindows(SceneManager._scene, 0);
+                }
+                liveRedrawTrackedBitmaps();
+            } catch (e) {}
+        }, 30);
+    }
+
+    function dispatchBatch(isHighLane) {
+        if (!ws || ws.readyState !== 1) return;
+        var batch = [];
+        var srcList = isHighLane ? pendingHighList : pendingLookaheadList;
+        var maxBatch = isHighLane ? 8 : 6;
+        while (batch.length < maxBatch && srcList.length > 0) {
+            var item = srcList.shift();
+            delete pendingTextsMap[item];
+            if (!translationCache[item] && !translatedSet[item]) {
+                batch.push(item);
+            }
+        }
+        if (batch.length === 0) return;
+
+        if (isHighLane) inFlightHigh++;
+        else inFlightLow++;
+        var batchEpoch = sceneEpoch;
+        sendRpc('text.batchTranslate', { sceneEpoch: batchEpoch, texts: batch }, function (res) {
+            if (isHighLane) inFlightHigh = Math.max(0, inFlightHigh - 1);
+            else inFlightLow = Math.max(0, inFlightLow - 1);
+
+            if (res && !res.paused && Array.isArray(res.translations)) {
+                var changed = false;
+                for (var i = 0; i < batch.length; i++) {
+                    var orig = batch[i];
+                    var tr = res.translations[i];
+                    if (tr && tr !== orig) {
+                        translationCache[orig] = tr;
+                        translatedSet[tr] = true;
+                        // 多行对白译文行数一致时同步填充单行缓存，确保 Game_Message.add 也能 0ms 命中
+                        if (orig.indexOf('\n') !== -1 && tr.indexOf('\n') !== -1) {
+                            var oLines = orig.split('\n');
+                            var tLines = tr.split('\n');
+                            if (oLines.length === tLines.length) {
+                                for (var k = 0; k < oLines.length; k++) {
+                                    if (oLines[k].trim() && tLines[k].trim()) {
+                                        translationCache[oLines[k]] = tLines[k];
+                                        translatedSet[tLines[k]] = true;
+                                    }
+                                }
+                            }
                         }
+                        changed = true;
                     }
                 }
-            } catch (e) {}
-        }, 120);
+                if (changed) scheduleSceneRefresh();
+            }
+            if (totalPendingCount() > 0) {
+                scheduleFlush();
+            }
+        });
     }
 
     function scheduleFlush() {
         if (flushTimer || totalPendingCount() === 0) return;
-        if (inFlightBatches >= 3) return;
         flushTimer = setTimeout(function () {
             flushTimer = null;
-            if (totalPendingCount() === 0) return;
             if (!ws || ws.readyState !== 1) return;
-            if (inFlightBatches >= 3) return;
-
-            // 严格优先抽取当前画面文字（最多 10 条/批），再补少量前后页预读
-            var batch = [];
-            while (batch.length < 10 && pendingHighList.length > 0) {
-                var h = pendingHighList.shift();
-                delete pendingTextsMap[h];
-                if (!translationCache[h] && !translatedSet[h]) batch.push(h);
+            // 当前画面独占 4 条高速通道（10ms 极速发包），绝不被后台预读阻塞
+            while (pendingHighList.length > 0 && inFlightHigh < 4) {
+                dispatchBatch(true);
             }
-            while (batch.length < 10 && pendingLookaheadList.length > 0) {
-                var l = pendingLookaheadList.shift();
-                delete pendingTextsMap[l];
-                if (!translationCache[l] && !translatedSet[l]) batch.push(l);
+            // 仅当当前画面全部发出后，最多用 1 条低优通道做 ±2 页对话预读
+            if (pendingHighList.length === 0 && pendingLookaheadList.length > 0 && inFlightLow < 1) {
+                dispatchBatch(false);
             }
-            if (batch.length === 0) {
-                if (totalPendingCount() > 0) scheduleFlush();
-                return;
-            }
-
-            inFlightBatches++;
-            var batchEpoch = sceneEpoch;
-            sendRpc('text.batchTranslate', { sceneEpoch: batchEpoch, texts: batch }, function (res) {
-                inFlightBatches = Math.max(0, inFlightBatches - 1);
-                if (res && !res.paused && Array.isArray(res.translations)) {
-                    var changed = false;
-                    for (var i = 0; i < batch.length; i++) {
-                        var tr = res.translations[i];
-                        if (tr && tr !== batch[i]) {
-                            translationCache[batch[i]] = tr;
-                            translatedSet[tr] = true;
-                            changed = true;
-                        }
-                    }
-                    if (changed) scheduleSceneRefresh();
-                }
-                if (totalPendingCount() > 0) {
-                    scheduleFlush();
-                }
-            });
-
-            if (totalPendingCount() > 0 && inFlightBatches < 3) {
-                scheduleFlush();
-            }
-        }, 25);
+        }, 10);
     }
 
     function translateSync(text, highPriority) {
@@ -468,15 +684,60 @@
         return text;
     }
 
+    // Hook Bitmap.drawText：兜底直接绘制在 Sprite.bitmap 上的自定义标题/HUD 插件，译文返回后可就地重绘
+    var _origBitmapDrawText = (typeof Bitmap !== 'undefined' && Bitmap.prototype && Bitmap.prototype.drawText)
+        ? Bitmap.prototype.drawText
+        : null;
+    if (_origBitmapDrawText) {
+        Bitmap.prototype.drawText = function (text, x, y, maxWidth, lineHeight, align) {
+            try {
+                if (inWindowDrawDepth === 0 && typeof text === 'string' && text.trim()) {
+                    var orig = text;
+                    var tr = translateSync(orig, true);
+                    if (tr !== orig) {
+                        text = tr;
+                    } else if (!translatedSet[orig] && !/^[\d\s.,:/+\-%()[\]{}!！?？~～・…―—_]+$/.test(orig)) {
+                        if (!this.__tcDraws) this.__tcDraws = [];
+                        if (this.__tcDraws.length < 24) {
+                            this.__tcDraws.push({
+                                orig: orig,
+                                x: x,
+                                y: y,
+                                maxWidth: maxWidth,
+                                lineHeight: lineHeight,
+                                align: align,
+                                fontFace: this.fontFace,
+                                fontSize: this.fontSize,
+                                textColor: this.textColor,
+                                outlineColor: this.outlineColor,
+                                outlineWidth: this.outlineWidth
+                            });
+                            if (trackedBitmaps.indexOf(this) === -1) {
+                                trackedBitmaps.push(this);
+                                if (trackedBitmaps.length > 16) trackedBitmaps.shift();
+                            }
+                        }
+                    }
+                }
+            } catch (e) {}
+            return _origBitmapDrawText.call(this, text, x, y, maxWidth, lineHeight, align);
+        };
+    }
+
     // Hook Window_Base 文本绘制与字体/字号控制（兼容 MV 与 MZ 双代 API，带防御性守卫）
     if (typeof Window_Base !== 'undefined') {
         var _drawText = Window_Base.prototype.drawText;
         if (_drawText) {
             Window_Base.prototype.drawText = function (text, x, y, maxWidth, align) {
                 try {
-                    if (typeof text === 'string') text = translateSync(text);
+                    if (typeof text === 'string') text = translateSync(text, true);
                 } catch (e) {}
-                return _drawText.call(this, text, x, y, maxWidth, align);
+                inWindowDrawDepth++;
+                try {
+                    return _drawText.call(this, text, x, y, maxWidth, align);
+                } finally {
+                    inWindowDrawDepth--;
+                }
             };
         }
 
@@ -484,7 +745,7 @@
         if (_convertEscape) {
             Window_Base.prototype.convertEscapeCharacters = function (text) {
                 try {
-                    if (typeof text === 'string') text = translateSync(text);
+                    if (typeof text === 'string') text = translateSync(text, true);
                 } catch (e) {}
                 return _convertEscape.call(this, text);
             };
@@ -552,55 +813,54 @@
         }
     }
 
-    // DataManager.onLoad：实时翻译模式下严禁下钻遍历全部道具/技能/敌人/状态数据库！
-    // 1) 对已缓存词条直接 0 延迟回填数据库；
-    // 2) 仅对 $dataSystem.terms 的通用系统 UI（标题/菜单命令/基础属性，约 30~40 词）做轻量按需翻译，其余物品/技能等在玩家实际打开对应页面绘制时即时翻译。
+    // DataManager.onLoad：实时模式下完全不发启动后台请求，仅将已有本地缓存 0 延迟回填数据库！
+    // 所有可见画面文字（标题按钮、菜单、对话、道具说明）由实际渲染时的 Hook 零竞争独占高速通道。
     if (typeof DataManager !== 'undefined') {
         var _dmOnLoad = DataManager.onLoad;
         if (_dmOnLoad) {
             DataManager.onLoad = function (object) {
                 _dmOnLoad.call(this, object);
                 try {
-                    // 已有本地缓存的直接瞬间回填，绝不触发任何网络翻译请求
                     applyCacheToDatabase(object);
-                    if (object && typeof object === 'object' && object.terms) {
-                        if (typeof object.gameTitle === 'string' && object.gameTitle.trim()) {
-                            translateSync(object.gameTitle, false);
-                        }
-                        var uiGroups = ['commands', 'basic', 'params'];
-                        for (var g = 0; g < uiGroups.length; g++) {
-                            var arr = object.terms[uiGroups[g]];
-                            if (!Array.isArray(arr)) continue;
-                            for (var c = 0; c < arr.length; c++) {
-                                if (typeof arr[c] === 'string' && arr[c].trim()) {
-                                    arr[c] = translateSync(arr[c], false);
-                                }
-                            }
-                        }
-                    }
                 } catch (e) {}
             };
         }
     }
 
-    // Hook Window_Help（选中物品/技能时立即高优先级翻译当前说明栏）
+    // Hook Window_Help（记住原文，译文返回后立即就地替换说明栏）
     if (typeof Window_Help !== 'undefined' && Window_Help.prototype.setText) {
         var _helpSetText = Window_Help.prototype.setText;
         Window_Help.prototype.setText = function (text) {
             try {
-                if (typeof text === 'string') text = translateSync(text, true);
+                if (typeof text === 'string') {
+                    if (!translatedSet[text]) this.__tcOrigHelpText = text;
+                    text = translateSync(text, true);
+                }
             } catch (e) {}
             return _helpSetText.call(this, text);
         };
     }
 
-    // Hook Game_Message（当前对话、说话人名、选项均走最高优先级队列）
+    // Hook Game_Message（记录每页原始文本/说话人/选项，供 Window_Message 与 Window_ChoiceList 译文回传后立即就地替换）
     if (typeof Game_Message !== 'undefined') {
+        var _gmClear = Game_Message.prototype.clear;
+        if (_gmClear) {
+            Game_Message.prototype.clear = function () {
+                this.__tcOrigTexts = [];
+                this.__tcOrigSpeaker = '';
+                this.__tcOrigChoices = null;
+                return _gmClear.call(this);
+            };
+        }
         var _gmAdd = Game_Message.prototype.add;
         if (_gmAdd) {
             Game_Message.prototype.add = function (text) {
                 try {
-                    if (typeof text === 'string') text = translateSync(text, true);
+                    if (typeof text === 'string') {
+                        if (!Array.isArray(this.__tcOrigTexts)) this.__tcOrigTexts = [];
+                        this.__tcOrigTexts.push(text);
+                        text = translateSync(text, true);
+                    }
                 } catch (e) {}
                 return _gmAdd.call(this, text);
             };
@@ -609,7 +869,10 @@
         if (_gmSetSpeaker) {
             Game_Message.prototype.setSpeakerName = function (speakerName) {
                 try {
-                    if (typeof speakerName === 'string') speakerName = translateSync(speakerName, true);
+                    if (typeof speakerName === 'string') {
+                        this.__tcOrigSpeaker = speakerName;
+                        speakerName = translateSync(speakerName, true);
+                    }
                 } catch (e) {}
                 return _gmSetSpeaker.call(this, speakerName);
             };
@@ -619,6 +882,7 @@
             Game_Message.prototype.setChoices = function (choices, defaultType, cancelType) {
                 try {
                     if (Array.isArray(choices)) {
+                        this.__tcOrigChoices = choices.slice();
                         choices = choices.map(function (c) {
                             return typeof c === 'string' ? translateSync(c, true) : c;
                         });
@@ -629,7 +893,35 @@
         }
     }
 
-    // 精准 ±2 页局部预读（绝不扫描整张地图所有事件！仅在玩家实际触发对话时，往后最多预读紧邻的 2 页对白/选项）
+    // Hook Window_Message.startMessage（绑定本页原文快照，支持译文返回时就地热替换为中文）
+    if (typeof Window_Message !== 'undefined' && Window_Message.prototype.startMessage) {
+        var _wmStart = Window_Message.prototype.startMessage;
+        Window_Message.prototype.startMessage = function () {
+            try {
+                if (typeof $gameMessage !== 'undefined' && $gameMessage && Array.isArray($gameMessage.__tcOrigTexts)) {
+                    var origLines = $gameMessage.__tcOrigTexts.slice();
+                    var origJoined = origLines.join('\n');
+                    this.__tcOrigLines = origLines;
+                    this.__tcOrigJoined = origJoined;
+                    var hit = lookupParagraphTranslation(origJoined, origLines);
+                    this.__tcAppliedTranslation = Boolean(hit && hit !== origJoined);
+                    if (!this.__tcAppliedTranslation && origJoined.trim()) {
+                        translateSync(origJoined, true);
+                    }
+                    if (this._nameBoxWindow) {
+                        this._nameBoxWindow.__tcAppliedSpeaker = null;
+                    }
+                } else {
+                    this.__tcOrigLines = null;
+                    this.__tcOrigJoined = '';
+                    this.__tcAppliedTranslation = true;
+                }
+            } catch (e) {}
+            return _wmStart.call(this);
+        };
+    }
+
+    // 精准 +2 页局部预读（绝不扫描整图！且整段合拼发送，不再把同一页重复拆成单行+整段浪费 3 倍时间）
     if (typeof Game_Interpreter !== 'undefined' && Game_Interpreter.prototype.command101) {
         var _cmd101 = Game_Interpreter.prototype.command101;
         Game_Interpreter.prototype.command101 = function () {
@@ -637,47 +929,49 @@
                 var list = this._list;
                 var startIdx = typeof this._index === 'number' ? this._index : 0;
                 if (Array.isArray(list) && startIdx >= 0) {
-                    var pagesAhead = 0;
-                    var maxSteps = Math.min(list.length, startIdx + 36);
+                    var pagesSeen = 0;
+                    var maxSteps = Math.min(list.length, startIdx + 30);
                     var i = startIdx;
                     var curPageBlock = [];
-                    while (i < maxSteps && pagesAhead <= 2) {
+                    var flushPage = function (pIdx) {
+                        if (curPageBlock.length === 0) return;
+                        var joined = curPageBlock.join('\n');
+                        // 当前页 (pIdx === 1) 走高优通道，紧邻的后 2 页 (pIdx === 2, 3) 走低优预读
+                        translateSync(joined, pIdx <= 1);
+                        curPageBlock = [];
+                    };
+                    while (i < maxSteps && pagesSeen <= 3) {
                         var cmd = list[i];
                         if (!cmd || !cmd.parameters) { i++; continue; }
                         if (cmd.code === 101) {
-                            if (curPageBlock.length > 1) {
-                                translateSync(curPageBlock.join('\n'), pagesAhead === 0);
-                            }
-                            curPageBlock = [];
+                            flushPage(pagesSeen);
+                            pagesSeen++;
+                            if (pagesSeen > 3) break;
                             if (typeof cmd.parameters[4] === 'string' && cmd.parameters[4].trim()) {
-                                translateSync(cmd.parameters[4], pagesAhead === 0);
+                                translateSync(cmd.parameters[4], pagesSeen <= 1);
                             }
-                            pagesAhead++;
                             i++;
                         } else if (cmd.code === 401 || cmd.code === 405) {
                             var ln = cmd.parameters[0];
                             if (typeof ln === 'string' && ln.trim()) {
                                 curPageBlock.push(ln);
-                                translateSync(ln, pagesAhead <= 1);
                             }
                             i++;
                         } else if (cmd.code === 102 && Array.isArray(cmd.parameters[0])) {
+                            flushPage(pagesSeen);
                             cmd.parameters[0].forEach(function (ch) {
                                 if (typeof ch === 'string' && ch.trim()) {
-                                    translateSync(ch, pagesAhead <= 1);
+                                    translateSync(ch, pagesSeen <= 1);
                                 }
                             });
                             break;
                         } else if (cmd.code === 0 || cmd.code === 115 || cmd.code === 117 || cmd.code === 201) {
-                            // 遇到事件结束/跳转/公共事件/切换地图即停止预读，绝不下钻
                             break;
                         } else {
                             i++;
                         }
                     }
-                    if (curPageBlock.length > 1) {
-                        translateSync(curPageBlock.join('\n'), pagesAhead <= 1);
-                    }
+                    flushPage(pagesSeen);
                 }
             } catch (e) {}
             return _cmd101.apply(this, arguments);

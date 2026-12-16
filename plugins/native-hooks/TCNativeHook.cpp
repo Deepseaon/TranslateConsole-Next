@@ -1123,12 +1123,17 @@ begin
           @last_scene_id = sid
         end
         @frame_tick += 1
-        return if (@frame_tick % 10) != 0
+        return if (@frame_tick % 3) != 0
         v = API_VER.call
         return if v == @last_ver || v <= 1
         @last_ver = v
         refresh_scene_windows
       rescue
+      end
+
+      def self.last_msg_orig=(s)
+        @last_msg_orig = s
+        @last_msg_swapped = false
       end
 
       def self.refresh_scene_windows
@@ -1138,8 +1143,28 @@ begin
           w = sc.instance_variable_get(iv)
           next unless w && defined?(Window) && w.is_a?(Window)
           next if w.respond_to?(:disposed?) && w.disposed?
-          # 不打断正在逐字打印的对白框
-          next if defined?(Window_Message) && w.is_a?(Window_Message)
+          if defined?(Window_Message) && w.is_a?(Window_Message)
+            # 当对话框已打开并等待玩家按键时，译文一到立刻就地重绘为中文（无需翻页再回来）
+            begin
+              if !@last_msg_swapped && @last_msg_orig && !@last_msg_orig.empty? &&
+                 w.respond_to?(:open?) && w.open? && w.respond_to?(:pause) && w.pause &&
+                 w.respond_to?(:contents) && w.contents && w.respond_to?(:draw_text_ex)
+                s = to_utf8(@last_msg_orig)
+                hit = s ? tr_one(s) : nil
+                if hit && hit != s
+                  nx = w.respond_to?(:new_line_x) ? w.new_line_x : 0
+                  w.contents.clear
+                  w.reset_font_settings if w.respond_to?(:reset_font_settings)
+                  w.draw_face($game_message.face_name, $game_message.face_index, 0, 0) if w.respond_to?(:draw_face) && defined?($game_message) && $game_message && !$game_message.face_name.to_s.empty?
+                  w.draw_text_ex(nx, 0, hit)
+                  w.pause = true
+                  @last_msg_swapped = true
+                end
+              end
+            rescue
+            end
+            next
+          end
           begin
             if defined?(Window_Command) && w.is_a?(Window_Command)
               w.clear_command_list if w.respond_to?(:clear_command_list)
@@ -1254,7 +1279,10 @@ begin
         if method_defined?(:all_text) && !method_defined?(:tc_orig_all_text)
           alias tc_orig_all_text all_text
           def all_text
-            TCNext.tr(tc_orig_all_text, false)
+            orig = tc_orig_all_text
+            res = TCNext.tr(orig, false)
+            TCNext.last_msg_orig = (res == orig ? orig : nil)
+            res
           end
         end
         if method_defined?(:choices) && !method_defined?(:tc_orig_choices)
